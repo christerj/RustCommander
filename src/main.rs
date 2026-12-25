@@ -8,6 +8,7 @@ mod filter;
 mod i18n;
 mod name_index;
 mod pane;
+mod shell_menu;
 
 use app::CommanderApp;
 use eframe::egui;

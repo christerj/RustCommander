@@ -14,6 +14,7 @@ use crate::file_ops::{self, ClipboardFiles, DriveInfo, FileEntry};
 use crate::i18n::Language;
 use crate::name_index::{self, IndexProgress, NameIndex, SearchHit};
 use crate::pane::{Pane, PaneError, PaneGroup, SortColumn};
+use crate::shell_menu::{self, MenuFor};
 
 const ROW_HEIGHT: f32 = 22.0;
 const PREVIEW_MAX_BYTES: usize = 64 * 1024;
@@ -121,6 +122,10 @@ enum Command {
     RebuildIndex,
     Explorer,
     Terminal,
+    /// The Windows menu for the selected files.
+    WindowsMenu,
+    /// The Windows menu for the current folder.
+    WindowsFolderMenu,
     Shortcuts,
     About,
 }
@@ -202,6 +207,8 @@ fn entry_menu(menu: &mut MenuUi<'_>, lang: Language, target: MenuTarget) {
     menu.separator();
     menu.item(true, lang.cmd_explorer(), "", Command::Explorer);
     menu.item(true, lang.cmd_properties(), "", Command::Properties);
+    menu.separator();
+    menu.item(true, lang.cmd_windows_menu(), lang.key_windows_menu(), Command::WindowsMenu);
 }
 
 /// Context menu for `..` and the empty area below the files.
@@ -216,6 +223,8 @@ fn folder_menu(menu: &mut MenuUi<'_>, lang: Language) {
     menu.separator();
     menu.item(true, lang.cmd_terminal(), "", Command::Terminal);
     menu.item(true, lang.cmd_folder_properties(), "", Command::FolderProperties);
+    menu.separator();
+    menu.item(true, lang.cmd_windows_menu(), lang.key_windows_menu(), Command::WindowsFolderMenu);
 }
 
 enum Dialog {
@@ -276,6 +285,10 @@ pub struct CommanderApp {
     close_after_transfer: bool,
     /// Labels and free space on their way from a background thread.
     drives_rx: Option<Receiver<Vec<DriveInfo>>>,
+    /// Windows menus that are open or still running a command.
+    shell_menus: Vec<Receiver<Result<(), String>>>,
+    /// Replaced in tests, which must not open menus on the desktop.
+    open_shell_menu: fn(MenuFor, Context) -> Receiver<Result<(), String>>,
     dialog_was_open: bool,
     paste_keys_were_down: bool,
     // Name index / instant search state
@@ -348,6 +361,8 @@ impl CommanderApp {
             active_transfers: Vec::new(),
             close_after_transfer: false,
             drives_rx: None,
+            shell_menus: Vec::new(),
+            open_shell_menu: |target, ctx| shell_menu::open(target, move || ctx.request_repaint()),
             dialog_was_open: false,
             paste_keys_were_down: false,
             name_index: cached_index,
@@ -452,7 +467,27 @@ impl CommanderApp {
             }
         }
 
-        // 3. Poll drive labels and free space.
+        // 3. Poll Windows menus, whose commands may have changed files.
+        let mut refresh = false;
+        let mut error = None;
+        self.shell_menus.retain(|rx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(Ok(())) => refresh = true,
+                    Ok(Err(err)) => error = Some(err),
+                    Err(TryRecvError::Empty) => return true,
+                    Err(TryRecvError::Disconnected) => return false,
+                }
+            }
+        });
+        if refresh {
+            self.refresh_both();
+        }
+        if let Some(err) = error {
+            self.set_err(self.lang.status_err_action(&err));
+        }
+
+        // 4. Poll drive labels and free space.
         if let Some(rx) = &self.drives_rx {
             match rx.try_recv() {
                 Ok(drives) => {
@@ -799,6 +834,16 @@ impl CommanderApp {
                 None => file_ops::open_with_default_app(&current_dir),
             },
             Command::Terminal => file_ops::open_terminal(&current_dir),
+            Command::WindowsMenu | Command::WindowsFolderMenu => {
+                let target = if command == Command::WindowsMenu {
+                    let targets = self.active_pane().action_targets();
+                    MenuFor::Items(targets.into_iter().map(|t| t.path).collect())
+                } else {
+                    MenuFor::Background(current_dir)
+                };
+                self.shell_menus.push((self.open_shell_menu)(target, ctx.clone()));
+                Ok(())
+            }
             Command::Shortcuts => {
                 self.dialog = Some(Dialog::Shortcuts);
                 Ok(())
@@ -1823,9 +1868,14 @@ impl CommanderApp {
                 if background.clicked() || background.secondary_clicked() {
                     clicked_activate = true;
                 }
-                background.context_menu(|ui| {
-                    folder_menu(&mut MenuUi { ui, chosen: &mut menu_command }, lang);
-                });
+                let shift = ui.input(|i| i.modifiers.shift);
+                if background.secondary_clicked() && shift {
+                    menu_command = Some(Command::WindowsFolderMenu);
+                } else {
+                    background.context_menu(|ui| {
+                        folder_menu(&mut MenuUi { ui, chosen: &mut menu_command }, lang);
+                    });
+                }
 
                 scroll_area.show_rows(ui, ROW_HEIGHT, num_rows, |ui, row_range| {
                     for row in row_range {
@@ -1925,14 +1975,23 @@ impl CommanderApp {
                             clicked_activate = true;
                             pane.target_row(row);
                         }
-                        resp.context_menu(|ui| {
-                            let menu = &mut MenuUi { ui, chosen: &mut menu_command };
-                            if pane.entries[row].is_parent {
-                                folder_menu(menu, lang);
+                        let is_parent = pane.entries[row].is_parent;
+                        if resp.secondary_clicked() && shift {
+                            menu_command = Some(if is_parent {
+                                Command::WindowsFolderMenu
                             } else {
-                                entry_menu(menu, lang, MenuTarget::of(pane));
-                            }
-                        });
+                                Command::WindowsMenu
+                            });
+                        } else {
+                            resp.context_menu(|ui| {
+                                let menu = &mut MenuUi { ui, chosen: &mut menu_command };
+                                if is_parent {
+                                    folder_menu(menu, lang);
+                                } else {
+                                    entry_menu(menu, lang, MenuTarget::of(pane));
+                                }
+                            });
+                        }
                         if resp.double_clicked() {
                             clicked_activate = true;
                             pane.cursor = row;
@@ -2716,6 +2775,7 @@ mod tests {
         texts: Vec<(String, egui::Rect)>,
         dir: PathBuf,
         time: f64,
+        modifiers: Modifiers,
     }
 
     impl TestWindow {
@@ -2731,7 +2791,13 @@ mod tests {
             let mut app = CommanderApp::with_index(&ctx, None);
             app.left = PaneGroup::new(dir.join("left"));
             app.right = PaneGroup::new(dir.join("right"));
-            let mut window = Self { ctx, app, texts: Vec::new(), dir, time: 0.0 };
+            let mut window = Self { ctx, app, texts: Vec::new(), dir, time: 0.0, modifiers: Modifiers::NONE };
+            // Reports what would have been opened as an error text.
+            window.app.open_shell_menu = |target, _| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(Err(format!("{target:?}"))).unwrap();
+                rx
+            };
             window.frame(vec![]);
             window.frame(vec![]);
             window
@@ -2780,7 +2846,7 @@ mod tests {
                     pos,
                     button,
                     pressed,
-                    modifiers: Modifiers::NONE,
+                    modifiers: self.modifiers,
                 }]);
             }
             self.frame(vec![]);
@@ -2856,6 +2922,28 @@ mod tests {
         w.click("Open in new tab", Primary);
         assert_eq!(w.app.left.tabs.len(), 2);
         assert_eq!(w.app.left.active().current_dir, w.dir.join("left").join("folder"));
+    }
+
+    #[test]
+    fn windows_menu_opens_from_the_menu_and_with_shift() {
+        let mut w = TestWindow::new("windows");
+        let dir = w.dir.join("left");
+        let status = |target| Language::En.status_err_action(&format!("{target:?}"));
+        let beta = status(MenuFor::Items(vec![dir.join("beta.txt")]));
+        let folder = status(MenuFor::Background(dir.clone()));
+
+        w.click("beta.txt", Secondary);
+        w.click("More options (Windows)...", Primary);
+        assert_eq!(w.app.status.0, beta);
+        assert!(w.app.shell_menus.is_empty());
+
+        w.modifiers = Modifiers::SHIFT;
+        w.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
+        w.click_at(egui::pos2(300.0, 600.0), Secondary);
+        assert_eq!(w.app.status.0, folder);
+        w.click("beta.txt", Secondary);
+        assert_eq!(w.app.status.0, beta);
+        assert!(!w.sees("Rename..."), "both menus opened");
     }
 
     #[test]

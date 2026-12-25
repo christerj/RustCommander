@@ -892,6 +892,8 @@ texts! {
     cmd_rebuild_index: "Rebuild search index", "Bygg om sökindex";
     cmd_explorer: "Show in Explorer", "Visa i Utforskaren";
     cmd_terminal: "Open terminal here", "Öppna terminal här";
+    cmd_windows_menu: "More options (Windows)...", "Fler alternativ (Windows)...";
+    key_windows_menu: "Shift+right-click", "Skift+högerklick";
     cmd_shortcuts: "Keyboard shortcuts", "Kortkommandon";
     cmd_about: "About Rust Commander", "Om Rust Commander";
     about_text: "A fast dual-pane file manager written in Rust.", "En snabb filhanterare med två paneler, skriven i Rust.";
@@ -928,6 +930,7 @@ impl Language {
                 ("Space / Insert", "Select and move down"),
                 ("Ctrl+A / Ctrl+D", "Select all / clear selection"),
                 ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut / paste files"),
+                ("Shift+right-click", "Windows context menu"),
                 ("F2", "Rename"),
                 ("F3 / F4", "View / edit"),
                 ("F5 / F6", "Copy / move to other pane"),
@@ -944,6 +947,7 @@ impl Language {
                 ("Space / Insert", "Markera och gå nedåt"),
                 ("Ctrl+A / Ctrl+D", "Markera alla / avmarkera"),
                 ("Ctrl+C / Ctrl+X / Ctrl+V", "Kopiera / klipp ut / klistra in filer"),
+                ("Skift+högerklick", "Windows egen meny"),
                 ("F2", "Byt namn"),
                 ("F3 / F4", "Visa / redigera"),
                 ("F5 / F6", "Kopiera / flytta till andra panelen"),
