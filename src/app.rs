@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,8 @@ const ROW_HEIGHT: f32 = 22.0;
 const PREVIEW_MAX_BYTES: usize = 64 * 1024;
 const QUICK_SEARCH_TIMEOUT: Duration = Duration::from_millis(1500);
 const SEARCH_RESULT_LIMIT: usize = 500;
+/// Opening the search window rebuilds an index older than this in the background.
+const INDEX_MAX_AGE_SECS: u64 = 60 * 60;
 
 // Färgtema med tydlig kontrast mellan aktiv och inaktiv panel (Total Commander-känsla)
 const COLOR_BG: Color32 = Color32::from_rgb(24, 28, 35);
@@ -40,6 +42,43 @@ const COLOR_OK: Color32 = Color32::from_rgb(152, 195, 121);
 enum Side {
     Left,
     Right,
+}
+
+/// Scroll offset that places row `row` of a `show_rows` list 40% down the visible area.
+/// `show_rows` adds the item spacing between rows, so it has to be counted here too.
+fn row_scroll_offset(ui: &egui::Ui, row: usize, list_height: f32) -> f32 {
+    let row_pitch = ROW_HEIGHT + ui.spacing().item_spacing.y;
+    (row as f32 * row_pitch - list_height * 0.4).max(0.0)
+}
+
+/// What the user chose in a dialog's button row during this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialogChoice {
+    None,
+    Confirm,
+    Cancel,
+}
+
+/// Draws the confirm and cancel buttons. Enter confirms, but only when it is not aimed at
+/// another focused widget, such as the Cancel button or a checkbox.
+fn dialog_buttons(
+    ui: &mut egui::Ui,
+    confirm: impl Into<egui::WidgetText>,
+    cancel: &str,
+) -> DialogChoice {
+    let confirm = ui.button(confirm.into());
+    let cancel = ui.button(cancel);
+    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    // A single-line text box gives up focus on Enter, so typing a name and pressing Enter works.
+    let enter_is_free = ui.memory(|m| m.focused().is_none());
+
+    if cancel.clicked() {
+        DialogChoice::Cancel
+    } else if confirm.clicked() || (enter && enter_is_free) {
+        DialogChoice::Confirm
+    } else {
+        DialogChoice::None
+    }
 }
 
 enum Dialog {
@@ -92,7 +131,13 @@ pub struct CommanderApp {
     quick_search: String,
     quick_search_at: Option<Instant>,
     quick_search_matched: bool,
-    active_transfer: Option<Arc<CopyProgress>>,
+    /// Running copies, moves and deletes, oldest first.
+    active_transfers: Vec<Arc<CopyProgress>>,
+    /// The user closed the window during a transfer; exit once all have stopped cleanly.
+    close_after_transfer: bool,
+    /// Labels and free space on their way from a background thread.
+    drives_rx: Option<Receiver<Vec<DriveInfo>>>,
+    dialog_was_open: bool,
     // Name index / instant search state
     name_index: Option<NameIndex>,
     index_progress: Option<Arc<IndexProgress>>,
@@ -102,6 +147,9 @@ pub struct CommanderApp {
     search_last_query: String,
     search_hits: Vec<SearchHit>,
     search_selected: usize,
+    /// The index changed, so repeat the search but keep the selected result.
+    search_index_changed: bool,
+    search_scroll_to_selected: bool,
     search_focus_requested: bool,
 }
 
@@ -115,7 +163,7 @@ impl CommanderApp {
         cc.egui_ctx.set_visuals(visuals);
 
         let lang = Language::default(); // English
-        let drives = file_ops::available_drives();
+        let drives = file_ops::list_drives();
         let home = std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
             .map(PathBuf::from)
@@ -138,7 +186,7 @@ impl CommanderApp {
         let cached_index = name_index::default_cache_path()
             .and_then(|p| NameIndex::load_from_file(&p).ok());
 
-        Self {
+        let mut app = Self {
             left: PaneGroup::new(home),
             right: PaneGroup::new(second_start),
             active: Side::Left,
@@ -150,7 +198,10 @@ impl CommanderApp {
             quick_search: String::new(),
             quick_search_at: None,
             quick_search_matched: true,
-            active_transfer: None,
+            active_transfers: Vec::new(),
+            close_after_transfer: false,
+            drives_rx: None,
+            dialog_was_open: false,
             name_index: cached_index,
             index_progress: None,
             index_rx: None,
@@ -159,7 +210,30 @@ impl CommanderApp {
             search_last_query: String::new(),
             search_hits: Vec::new(),
             search_selected: 0,
+            search_index_changed: false,
+            search_scroll_to_selected: false,
             search_focus_requested: false,
+        };
+        app.refresh_drives();
+        app
+    }
+
+    /// Updates the drive letters at once and fetches labels and free space in the background,
+    /// because an unreachable network drive can take a long time to answer.
+    fn refresh_drives(&mut self) {
+        let mut drives = file_ops::list_drives();
+        for drive in &mut drives {
+            if let Some(known) = self.drives.iter().find(|d| d.root == drive.root) {
+                *drive = DriveInfo { is_fixed: drive.is_fixed, ..known.clone() };
+            }
+        }
+        self.drives = drives;
+        if self.drives_rx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(file_ops::available_drives());
+            });
+            self.drives_rx = Some(rx);
         }
     }
 
@@ -188,62 +262,91 @@ impl CommanderApp {
         self.show_search = true;
         self.search_focus_requested = false;
         self.clear_quick_search();
-        if self.name_index.is_none() && self.index_progress.is_none() {
+        // An old index stays searchable while its replacement is built.
+        if self.name_index.as_ref().is_none_or(|idx| idx.age_secs() > INDEX_MAX_AGE_SECS) {
             self.start_index_build();
         }
     }
 
     fn poll_background_tasks(&mut self, ctx: &Context) {
-        // 1. Poll active Fast Copy / Move job.
-        if let Some(progress) = self.active_transfer.clone() {
-            if progress.is_done() {
-                let is_move = progress.op == TransferOp::Move;
-                let files = progress.files_done.load(Ordering::Relaxed);
-                let skipped = progress.skipped.load(Ordering::Relaxed);
-                let errors = progress.errors.load(Ordering::Relaxed);
-                let cancelled = progress.is_cancelled();
-                let first_err = progress
-                    .first_error
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone());
-
-                self.active_transfer = None;
-                self.refresh_both();
-
-                if cancelled {
-                    self.set_err(self.lang.transfer_cancelled());
-                } else if errors > 0 {
-                    self.set_err(
-                        self.lang
-                            .transfer_done_err(errors, first_err.as_deref().unwrap_or("")),
-                    );
-                } else {
-                    self.set_ok(self.lang.transfer_done(is_move, files, skipped));
-                }
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(80));
+        // 1. Poll background copies, moves and deletes.
+        let (finished, running): (Vec<_>, Vec<_>) =
+            self.active_transfers.drain(..).partition(|p| p.is_done());
+        self.active_transfers = running;
+        if self.close_after_transfer && self.active_transfers.is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if !finished.is_empty() {
+            self.refresh_both();
+            for progress in &finished {
+                self.report_finished(progress);
             }
+        }
+        if !self.active_transfers.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(80));
         }
 
         // 2. Poll background Name Index build.
-        if self.index_progress.is_some() {
-            if let Some(rx) = &self.index_rx {
-                if let Ok(index) = rx.try_recv() {
-                    self.name_index = Some(index);
-                    self.index_progress = None;
-                    self.index_rx = None;
-                    self.search_last_query.clear(); // re-run active search immediately
+        if let Some(progress) = &self.index_progress {
+            // Read `done` first: once it is set, a finished index is already in the channel.
+            let done = progress.done.load(Ordering::Acquire);
+            let index = self.index_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+            if done || index.is_some() {
+                self.index_progress = None;
+                self.index_rx = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+            if index.is_some() {
+                self.name_index = index;
+                self.search_index_changed = true;
+            }
+        }
+
+        // 3. Poll drive labels and free space.
+        if let Some(rx) = &self.drives_rx {
+            match rx.try_recv() {
+                Ok(drives) => {
+                    self.drives = drives;
+                    self.drives_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.drives_rx = None,
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(250));
                 }
             }
-            if let Some(p) = &self.index_progress {
-                if p.done.load(Ordering::Relaxed) {
-                    self.index_progress = None;
-                    self.index_rx = None;
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(120));
-                }
-            }
+        }
+    }
+
+    fn report_finished(&mut self, progress: &CopyProgress) {
+        let lang = self.lang;
+        let files = progress.files_done.load(Ordering::Relaxed);
+        let skipped = progress.skipped.load(Ordering::Relaxed);
+        let errors = progress.errors.load(Ordering::Relaxed);
+        let ok = files.saturating_sub(errors);
+        let first_err = progress
+            .first_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
+        let is_delete = matches!(progress.op, TransferOp::Delete | TransferOp::Recycle);
+
+        if progress.is_cancelled() {
+            self.set_err(if is_delete { lang.delete_cancelled() } else { lang.transfer_cancelled() });
+        } else if errors > 0 {
+            self.set_err(match progress.op {
+                TransferOp::Delete => lang.status_deleted_err(ok, &first_err),
+                TransferOp::Recycle => lang.status_recycled_err(ok, &first_err),
+                TransferOp::Copy | TransferOp::Move => lang.transfer_done_err(errors, &first_err),
+            });
+        } else {
+            self.set_ok(match progress.op {
+                TransferOp::Delete => lang.status_deleted(ok),
+                TransferOp::Recycle => lang.status_recycled(ok),
+                op => lang.transfer_done(op == TransferOp::Move, files, skipped),
+            });
         }
     }
 
@@ -328,7 +431,7 @@ impl CommanderApp {
     fn refresh_both(&mut self) {
         self.left.refresh_all();
         self.right.refresh_all();
-        self.drives = file_ops::available_drives();
+        self.refresh_drives();
     }
 
     fn swap_panes(&mut self) {
@@ -571,7 +674,7 @@ impl CommanderApp {
                 (
                     i.key_pressed(Key::F2),
                     i.key_pressed(Key::F3),
-                    i.key_pressed(Key::F4),
+                    i.key_pressed(Key::F4) && !i.modifiers.alt, // Alt+F4 closes the window
                     i.key_pressed(Key::F5),
                     i.key_pressed(Key::F6),
                     i.key_pressed(Key::F7) && !i.modifiers.alt,
@@ -840,19 +943,21 @@ impl CommanderApp {
             }
         });
 
-        // Live progress bar for active background Fast Copy / Move
-        if let Some(progress) = &self.active_transfer {
+        // Live progress bar for each background copy, move or delete
+        for progress in &self.active_transfers {
             ui.add_space(4.0);
-            let is_move = progress.op == TransferOp::Move;
-            let verb = if is_move {
-                lang.transfer_moving()
-            } else {
-                lang.transfer_copying()
+            let verb = match progress.op {
+                TransferOp::Copy => lang.transfer_copying(),
+                TransferOp::Move => lang.transfer_moving(),
+                TransferOp::Delete | TransferOp::Recycle => lang.transfer_deleting(),
             };
             let fd = progress.files_done.load(Ordering::Relaxed);
             let ft = progress.files_total.load(Ordering::Relaxed);
             let frac = progress.fraction();
-            let speed = file_ops::format_size(progress.speed_bps());
+            let speed = match progress.speed_bps() {
+                0 => String::new(),
+                bps => format!(" ({}/s)", file_ops::format_size(bps)),
+            };
             let cur = progress
                 .current_file
                 .lock()
@@ -862,7 +967,7 @@ impl CommanderApp {
                 ui.add(
                     egui::ProgressBar::new(frac)
                         .desired_width(220.0)
-                        .text(format!("{verb}: {fd}/{ft} ({speed}/s)")),
+                        .text(format!("{verb}: {fd}/{ft}{speed}")),
                 );
                 if !cur.is_empty() {
                     ui.label(RichText::new(cur).small().color(COLOR_MUTED));
@@ -1243,10 +1348,8 @@ impl CommanderApp {
                     .auto_shrink([false, false]);
 
                 if pane.scroll_to_cursor && num_rows > 0 {
-                    let target_y = pane.cursor as f32 * ROW_HEIGHT;
-                    scroll_area = scroll_area.vertical_scroll_offset(
-                        (target_y - list_height * 0.4).max(0.0),
-                    );
+                    scroll_area = scroll_area
+                        .vertical_scroll_offset(row_scroll_offset(ui, pane.cursor, list_height));
                     pane.scroll_to_cursor = false;
                 }
 
@@ -1312,7 +1415,9 @@ impl CommanderApp {
                             text_color,
                         );
 
-                        let size_text = if entry.is_dir {
+                        let size_text = if entry.is_dir && entry.is_link {
+                            lang.link_tag().to_string()
+                        } else if entry.is_dir {
                             lang.dir_tag().to_string()
                         } else {
                             file_ops::format_size(entry.size)
@@ -1433,7 +1538,10 @@ impl CommanderApp {
         let mut close = false;
         let mut pending_result: Option<Result<String, String>> = None;
         let mut pending_transfer: Option<(TransferOp, Vec<PathBuf>, PathBuf, ConflictMode)> = None;
+        let mut pending_delete: Option<(Vec<PathBuf>, bool)> = None;
+        let mut destination_error: Option<String> = None;
         let lang = self.lang;
+        let base_dir = self.active_pane().current_dir.clone();
 
         let Some(dialog) = &mut self.dialog else {
             return;
@@ -1467,16 +1575,23 @@ impl CommanderApp {
                             ui.radio_value(conflict, ConflictMode::Skip, lang.conflict_skip());
                             ui.radio_value(conflict, ConflictMode::KeepBoth, lang.conflict_keep_both());
                         });
-                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button(lang.dlg_copy_confirm()).clicked() || enter {
-                                let dst = PathBuf::from(destination.trim());
+                            let choice = dialog_buttons(ui, lang.dlg_copy_confirm(), lang.btn_cancel());
+                            if choice == DialogChoice::Confirm {
+                                let dst = match file_ops::resolve_destination(destination, &base_dir) {
+                                    Ok(dst) => dst,
+                                    Err(err) => {
+                                        // Keep the dialog open so the text can be corrected.
+                                        destination_error = Some(err.to_string());
+                                        return;
+                                    }
+                                };
                                 let srcs: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
                                 pending_transfer = Some((TransferOp::Copy, srcs, dst, *conflict));
                                 close = true;
                             }
-                            if ui.button(lang.btn_cancel()).clicked() {
+                            if choice == DialogChoice::Cancel {
                                 close = true;
                             }
                         });
@@ -1509,16 +1624,23 @@ impl CommanderApp {
                             ui.radio_value(conflict, ConflictMode::Skip, lang.conflict_skip());
                             ui.radio_value(conflict, ConflictMode::KeepBoth, lang.conflict_keep_both());
                         });
-                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button(lang.dlg_move_confirm()).clicked() || enter {
-                                let dst = PathBuf::from(destination.trim());
+                            let choice = dialog_buttons(ui, lang.dlg_move_confirm(), lang.btn_cancel());
+                            if choice == DialogChoice::Confirm {
+                                let dst = match file_ops::resolve_destination(destination, &base_dir) {
+                                    Ok(dst) => dst,
+                                    Err(err) => {
+                                        // Keep the dialog open so the text can be corrected.
+                                        destination_error = Some(err.to_string());
+                                        return;
+                                    }
+                                };
                                 let srcs: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
                                 pending_transfer = Some((TransferOp::Move, srcs, dst, *conflict));
                                 close = true;
                             }
-                            if ui.button(lang.btn_cancel()).clicked() {
+                            if choice == DialogChoice::Cancel {
                                 close = true;
                             }
                         });
@@ -1545,17 +1667,17 @@ impl CommanderApp {
                             edit.request_focus();
                             *focus_requested = true;
                         }
-                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button(lang.dlg_mkdir_confirm()).clicked() || enter {
+                            let choice = dialog_buttons(ui, lang.dlg_mkdir_confirm(), lang.btn_cancel());
+                            if choice == DialogChoice::Confirm {
                                 pending_result = Some(match file_ops::create_dir(parent, name) {
                                     Ok(p) => Ok(lang.status_created_dir(&p.display().to_string())),
                                     Err(e) => Err(lang.status_err_create_dir(&e.to_string())),
                                 });
                                 close = true;
                             }
-                            if ui.button(lang.btn_cancel()).clicked() {
+                            if choice == DialogChoice::Cancel {
                                 close = true;
                             }
                         });
@@ -1580,10 +1702,10 @@ impl CommanderApp {
                             edit.request_focus();
                             *focus_requested = true;
                         }
-                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button(lang.dlg_rename_confirm()).clicked() || enter {
+                            let choice = dialog_buttons(ui, lang.dlg_rename_confirm(), lang.btn_cancel());
+                            if choice == DialogChoice::Confirm {
                                 pending_result =
                                     Some(match file_ops::rename_entry(&target.path, new_name) {
                                         Ok(_) => Ok(lang.status_renamed(new_name.trim())),
@@ -1591,7 +1713,7 @@ impl CommanderApp {
                                     });
                                 close = true;
                             }
-                            if ui.button(lang.btn_cancel()).clicked() {
+                            if choice == DialogChoice::Cancel {
                                 close = true;
                             }
                         });
@@ -1630,39 +1752,18 @@ impl CommanderApp {
                         ui.checkbox(permanent, lang.dlg_delete_permanent_checkbox());
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            let enter = ui.input(|i| i.key_pressed(Key::Enter));
                             let confirm_btn = if *permanent {
                                 RichText::new(lang.dlg_delete_confirm()).color(COLOR_ERROR)
                             } else {
                                 RichText::new(lang.dlg_delete_confirm_recycle()).strong()
                             };
-                            if ui.button(confirm_btn).clicked() || enter {
-                                let mut ok = 0;
-                                let mut first_err = None;
-                                for t in targets.iter() {
-                                    let res = if *permanent {
-                                        file_ops::remove_entry(&t.path)
-                                    } else {
-                                        file_ops::move_to_recycle_bin(&t.path)
-                                    };
-                                    match res {
-                                        Ok(()) => ok += 1,
-                                        Err(e) => {
-                                            if first_err.is_none() {
-                                                first_err = Some(format!("{}: {e}", t.name));
-                                            }
-                                        }
-                                    }
-                                }
-                                pending_result = Some(match (*permanent, first_err) {
-                                    (true, None) => Ok(lang.status_deleted(ok)),
-                                    (true, Some(e)) => Err(lang.status_deleted_err(ok, &e)),
-                                    (false, None) => Ok(lang.status_recycled(ok)),
-                                    (false, Some(e)) => Err(lang.status_recycled_err(ok, &e)),
-                                });
+                            let choice = dialog_buttons(ui, confirm_btn, lang.btn_cancel());
+                            if choice == DialogChoice::Confirm {
+                                let paths = targets.iter().map(|t| t.path.clone()).collect();
+                                pending_delete = Some((paths, *permanent));
                                 close = true;
                             }
-                            if ui.button(lang.btn_cancel()).clicked() {
+                            if choice == DialogChoice::Cancel {
                                 close = true;
                             }
                         });
@@ -1710,11 +1811,18 @@ impl CommanderApp {
         if close {
             self.dialog = None;
         }
+        if let Some(err) = destination_error {
+            self.set_err(lang.status_err_destination(&err));
+        }
         if let Some((op, srcs, dst, conflict)) = pending_transfer {
             let is_move = op == TransferOp::Move;
             let progress = fast_copy::spawn_transfer(op, srcs, dst, conflict);
-            self.active_transfer = Some(progress);
+            self.active_transfers.push(progress);
             self.set_ok(lang.transfer_started(is_move));
+        }
+        if let Some((paths, permanent)) = pending_delete {
+            self.active_transfers.push(fast_copy::spawn_delete(paths, permanent));
+            self.set_ok(lang.delete_started());
         }
         if let Some(result) = pending_result {
             self.refresh_both();
@@ -1726,7 +1834,8 @@ impl CommanderApp {
     }
 
     fn draw_search_window(&mut self, ctx: &Context) {
-        if !self.show_search {
+        // An open dialog must be answered first; it would otherwise share Enter with the search.
+        if !self.show_search || self.dialog.is_some() {
             return;
         }
         let lang = self.lang;
@@ -1734,15 +1843,23 @@ impl CommanderApp {
         let mut rebuild = false;
         let mut jump_to: Option<SearchHit> = None;
 
-        // Re-run search only when query changed (or index just finished loading).
-        if self.search_query != self.search_last_query {
+        // Re-run search only when the query or the index changed.
+        let query_changed = self.search_query != self.search_last_query;
+        if query_changed || self.search_index_changed {
+            let selected = self.search_hits.get(self.search_selected).map(|h| h.path.clone());
             self.search_last_query = self.search_query.clone();
-            self.search_selected = 0;
-            if let Some(idx) = &self.name_index {
-                self.search_hits = idx.search(&self.search_query, SEARCH_RESULT_LIMIT);
-            } else {
-                self.search_hits.clear();
-            }
+            self.search_index_changed = false;
+            self.search_hits = self
+                .name_index
+                .as_ref()
+                .map(|idx| idx.search(&self.search_query, SEARCH_RESULT_LIMIT))
+                .unwrap_or_default();
+            // A refreshed index must not move the selection to another file.
+            self.search_selected = selected
+                .filter(|_| !query_changed)
+                .and_then(|path| self.search_hits.iter().position(|h| h.path == path))
+                .unwrap_or(0);
+            self.search_scroll_to_selected = true;
         }
 
         egui::Window::new(lang.search_title())
@@ -1793,7 +1910,7 @@ impl CommanderApp {
                         RichText::new(lang.search_index_stats(
                             idx.len(),
                             idx.unique_names(),
-                            idx.built_secs,
+                            idx.age_secs(),
                         ))
                         .small()
                         .color(COLOR_MUTED),
@@ -1812,9 +1929,11 @@ impl CommanderApp {
                 });
                 if up && self.search_selected > 0 {
                     self.search_selected -= 1;
+                    self.search_scroll_to_selected = true;
                 }
                 if down && self.search_selected + 1 < hit_count {
                     self.search_selected += 1;
+                    self.search_scroll_to_selected = true;
                 }
                 if enter && let Some(hit) = self.search_hits.get(self.search_selected) {
                     jump_to = Some(hit.clone());
@@ -1835,11 +1954,19 @@ impl CommanderApp {
                     }
                 }
 
-                ScrollArea::vertical()
+                let list_height = ui.available_height().min(330.0);
+                let mut scroll_area = ScrollArea::vertical()
                     .id_salt("search_results_scroll")
                     .max_height(330.0)
-                    .auto_shrink([false, false])
-                    .show_rows(ui, ROW_HEIGHT, hit_count, |ui, range| {
+                    .auto_shrink([false, false]);
+                if std::mem::take(&mut self.search_scroll_to_selected) {
+                    scroll_area = scroll_area.vertical_scroll_offset(row_scroll_offset(
+                        ui,
+                        self.search_selected,
+                        list_height,
+                    ));
+                }
+                scroll_area.show_rows(ui, ROW_HEIGHT, hit_count, |ui, range| {
                         for row in range {
                             let hit = &self.search_hits[row];
                             let is_sel = row == self.search_selected;
@@ -1912,8 +2039,20 @@ impl CommanderApp {
 impl eframe::App for CommanderApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if !self.active_transfers.is_empty() && ctx.input(|i| i.viewport().close_requested()) {
+            // Let the workers stop and remove their temp files before the process exits.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_after_transfer = true;
+            for progress in &self.active_transfers {
+                progress.cancel();
+            }
+        }
         self.poll_background_tasks(&ctx);
         self.handle_shortcuts(&ctx);
+        if self.dialog.is_some() {
+            // Everything behind a dialog is inactive until the dialog is answered.
+            ui.disable();
+        }
 
         egui::Panel::top("top_bar")
             .frame(
@@ -1946,7 +2085,103 @@ impl eframe::App for CommanderApp {
                 self.text_edit_focused = any_text_edit_focused;
             });
 
+        let dialog_open = self.dialog.is_some();
+        if dialog_open && !self.dialog_was_open {
+            // Take focus away from the panes so typing and Enter only reach the dialog.
+            ctx.memory_mut(|m| m.stop_text_input());
+        }
+        self.dialog_was_open = dialog_open;
         self.draw_dialog(&ctx);
-        self.draw_search_window(&ctx);
+        if !dialog_open {
+            self.draw_search_window(&ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(key: Key) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Runs a dialog with a text box, a checkbox and the button row, one frame per key.
+    /// Returns the choice made in the last frame.
+    fn press(keys: &[Key], focus_text_box: bool) -> DialogChoice {
+        let ctx = Context::default();
+        let (mut text, mut checked) = (String::from("name"), false);
+        let mut choice = DialogChoice::None;
+        let mut first = true;
+        let mut frames = vec![egui::RawInput::default(), egui::RawInput::default()];
+        for k in keys {
+            frames.push(key(*k));
+        }
+        for input in frames {
+            let mut output = ctx.run_ui(input, |ui| {
+                let edit = ui.text_edit_singleline(&mut text);
+                if first && focus_text_box {
+                    edit.request_focus();
+                }
+                first = false;
+                ui.checkbox(&mut checked, "permanent");
+                choice = dialog_buttons(ui, "OK", "Cancel");
+            });
+            output.textures_delta.clear();
+        }
+        choice
+    }
+
+    #[test]
+    fn enter_confirms_only_when_no_other_widget_has_focus() {
+        assert_eq!(press(&[Key::Enter], false), DialogChoice::Confirm);
+        assert_eq!(press(&[Key::Enter], true), DialogChoice::Confirm);
+
+        // Tab order from the text box: checkbox, OK, Cancel.
+        let tab = Key::Tab;
+        assert_eq!(press(&[tab, Key::Enter], true), DialogChoice::None);
+        assert_eq!(press(&[tab, tab, Key::Enter], true), DialogChoice::Confirm);
+        assert_eq!(press(&[tab, tab, tab, Key::Enter], true), DialogChoice::Cancel);
+    }
+
+    #[test]
+    fn scrolling_to_a_row_makes_it_visible_in_long_lists() {
+        for row in [0, 10, 75, 1_000, 9_999] {
+            let ctx = Context::default();
+            let mut visible = false;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(600.0, 600.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let offset = row_scroll_offset(ui, row, 400.0);
+                    ScrollArea::vertical()
+                        .max_height(400.0)
+                        .vertical_scroll_offset(offset)
+                        .show_rows(ui, ROW_HEIGHT, 10_000, |ui, range| {
+                            visible = false;
+                            for r in range {
+                                let size = Vec2::new(100.0, ROW_HEIGHT);
+                                let (rect, _) = ui.allocate_exact_size(size, Sense::click());
+                                if r == row {
+                                    visible = ui.clip_rect().contains_rect(rect);
+                                }
+                            }
+                        });
+                });
+                output.textures_delta.clear();
+            }
+            assert!(visible, "row {row} is outside the visible list");
+        }
     }
 }

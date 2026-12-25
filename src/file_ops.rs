@@ -11,6 +11,9 @@ pub struct FileEntry {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_parent: bool,
+    /// A symbolic link or junction (for a folder link, `is_dir` is also true).
+    pub is_link: bool,
+    pub is_hidden: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
 }
@@ -31,8 +34,20 @@ impl DriveInfo {
     }
 }
 
-/// Returns available drives using Win32 `GetLogicalDrives` (avoids stalling on
-/// empty card readers or offline paths), along with volume label and free space.
+/// Lists drive letters and types only, without contacting the drives, so it never stalls.
+pub fn list_drives() -> Vec<DriveInfo> {
+    #[cfg(windows)]
+    {
+        win::list_drives()
+    }
+    #[cfg(not(windows))]
+    {
+        available_drives()
+    }
+}
+
+/// Lists drives with volume label and free space. This contacts every drive and can wait a
+/// long time for an unreachable network drive, so call it from a background thread.
 pub fn available_drives() -> Vec<DriveInfo> {
     #[cfg(windows)]
     {
@@ -60,6 +75,8 @@ pub fn read_dir_entries(dir: &Path) -> io::Result<Vec<FileEntry>> {
             path: parent.to_path_buf(),
             is_dir: true,
             is_parent: true,
+            is_link: false,
+            is_hidden: false,
             size: 0,
             modified: None,
         });
@@ -77,10 +94,12 @@ pub fn read_dir_entries(dir: &Path) -> io::Result<Vec<FileEntry>> {
             .metadata()
             .or_else(|_| fs::symlink_metadata(&path))
             .ok();
+        let is_link = metadata.as_ref().is_some_and(|m| m.is_symlink());
         let is_dir = metadata
             .as_ref()
-            .map(|m| m.is_dir())
+            .map(|m| m.is_dir() || is_folder_link(m, &path))
             .unwrap_or_else(|| path.is_dir());
+        let is_hidden = name.starts_with('.') || metadata.as_ref().is_some_and(has_hidden_flag);
         let size = if is_dir {
             0
         } else {
@@ -93,12 +112,75 @@ pub fn read_dir_entries(dir: &Path) -> io::Result<Vec<FileEntry>> {
             path,
             is_dir,
             is_parent: false,
+            is_link,
+            is_hidden,
             size,
             modified,
         });
     }
 
     Ok(entries)
+}
+
+/// Whether `meta` (read without following links) is a link to a folder. On Windows the link
+/// itself records this, so an unreachable target is never contacted.
+fn is_folder_link(meta: &fs::Metadata, path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        let _ = path;
+        meta.file_type().is_symlink_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink() && path.is_dir()
+    }
+}
+
+fn has_hidden_flag(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Copies one file, including its dates, attributes and alternate data streams on Windows.
+/// `on_progress` receives the total bytes copied so far and returns `false` to cancel.
+pub fn copy_file_with_progress(
+    src: &Path,
+    dst: &Path,
+    on_progress: &mut dyn FnMut(u64) -> bool,
+) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        win::copy_file_with_progress(src, dst, on_progress)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        let mut reader = fs::File::open(src)?;
+        let mut writer = fs::File::create(dst)?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut copied = 0u64;
+        while on_progress(copied) {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                let meta = reader.metadata()?;
+                writer.set_modified(meta.modified()?)?;
+                return fs::set_permissions(dst, meta.permissions());
+            }
+            writer.write_all(&buf[..n])?;
+            copied += n as u64;
+        }
+        Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"))
+    }
 }
 
 /// Formats byte sizes in a compact human-readable form (e.g. `1.4 MB`).
@@ -260,27 +342,111 @@ pub fn rename_entry(src: &Path, new_name: &str) -> io::Result<PathBuf> {
             "Name cannot be empty",
         ));
     }
+    // `\\` and `/` would move the item elsewhere; `:` would address a drive or a hidden stream.
+    if trimmed.contains(['\\', '/', ':']) || trimmed == "." || trimmed == ".." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Name cannot contain \\ / or :",
+        ));
+    }
     let parent = src
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing parent folder"))?;
     let dst = parent.join(trimmed);
-    fs::rename(src, &dst)?;
+    rename_no_replace(src, &dst)?;
     Ok(dst)
 }
 
-/// Permanently removes a file or directory tree.
-pub fn remove_entry(path: &Path) -> io::Result<()> {
-    if path.is_dir() {
+/// Renames `src` to `dst`, failing if another item already has that name.
+/// Changing only the upper/lower case of a name still works.
+pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        win::rename_no_replace(src, dst)
+    }
+    #[cfg(not(windows))]
+    {
+        if fs::symlink_metadata(dst).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(src, dst)
+    }
+}
+
+/// Returns `true` if both paths lead to the same existing file or folder, even when they are
+/// spelled differently (mapped or `subst` drives, links, upper/lower case).
+pub fn is_same_file(a: &Path, b: &Path) -> bool {
+    // `b` is usually a destination that does not exist yet, so look at it first.
+    let Ok(real_b) = fs::canonicalize(b) else {
+        return false;
+    };
+    let Ok(real_a) = fs::canonicalize(a) else {
+        return false;
+    };
+    if real_a == real_b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // Catches a local folder that is also reached through a network share.
+        matches!((win::file_id(a), win::file_id(b)), (Some(x), Some(y)) if x == y)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Turns the text of a destination box into a full path. Relative text is resolved against
+/// `base` (the visible folder), never against the hidden process working directory.
+pub fn resolve_destination(input: &str, base: &Path) -> io::Result<PathBuf> {
+    let invalid = |msg| Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+    let text = input.trim();
+    if text.is_empty() {
+        return invalid("Destination cannot be empty");
+    }
+    // On Windows a bare `D:` means "wherever D: was last", so read it as the drive root.
+    let path = if cfg!(windows) && text.len() == 2 && text.ends_with(':') {
+        PathBuf::from(format!("{text}\\"))
+    } else {
+        base.join(text)
+    };
+    if !path.is_absolute() {
+        return invalid("Destination must be a full path");
+    }
+    std::path::absolute(path)
+}
+
+/// Permanently removes a file or directory tree. Links are removed, never followed.
+/// `keep_going` is called with each path first; returning `false` stops the deletion.
+pub fn remove_tree(path: &Path, keep_going: &dyn Fn(&Path) -> bool) -> io::Result<()> {
+    if !keep_going(path) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            remove_tree(&entry?.path(), keep_going)?;
+        }
+        // The folder is empty now; unlike `remove_dir` this also handles read-only folders.
         fs::remove_dir_all(path)
+    } else if cfg!(windows) && is_folder_link(&meta, path) {
+        fs::remove_dir(path)
     } else {
         fs::remove_file(path)
     }
+}
+
+#[cfg(any(test, not(windows)))]
+pub fn remove_entry(path: &Path) -> io::Result<()> {
+    remove_tree(path, &|_| true)
 }
 
 /// Moves a file or folder to the Windows Recycle Bin.
 /// On fixed NTFS drives, tries a direct `$Recycle.Bin\<SID>` rename first (inspired by
 /// `rustyfiles`'s `fastrecycle.rs`, MIT) for millisecond speed on huge folders, and falls
 /// back to `SHFileOperationW` for cloud-only files, non-NTFS drives, or errors.
+/// Fails without deleting anything on drives that have no Recycle Bin.
 pub fn move_to_recycle_bin(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -466,10 +632,7 @@ fn hex_preview(limit: usize, data: &[u8]) -> String {
 pub fn open_with_default_app(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
-            .spawn()?;
-        Ok(())
+        win::shell_open(path)
     }
     #[cfg(target_os = "macos")]
     {
@@ -517,6 +680,14 @@ mod win {
     const FOF_NOCONFIRMATION: u16 = 0x0010;
     const FOF_ALLOWUNDO: u16 = 0x0040;
     const FOF_NOERRORUI: u16 = 0x0400;
+    const FOF_WANTNUKEWARNING: u16 = 0x4000;
+    const COPY_FILE_ALLOW_DECRYPTED_DESTINATION: u32 = 0x8;
+    const PROGRESS_CONTINUE: u32 = 0;
+    const PROGRESS_CANCEL: u32 = 1;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const SW_SHOWNORMAL: i32 = 1;
     const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 
     static RECYCLE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -542,6 +713,21 @@ mod win {
     }
 
     #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    #[repr(C)]
     struct SidAndAttributes {
         sid: *mut c_void,
         attributes: u32,
@@ -563,6 +749,23 @@ mod win {
         f_any_operations_aborted: i32,
         h_name_mappings: *mut c_void,
         lpsz_progress_title: *const u16,
+    }
+
+    type CopyProgressRoutine = unsafe extern "system" fn(
+        total_size: i64,
+        total_transferred: i64,
+        stream_size: i64,
+        stream_transferred: i64,
+        stream_number: u32,
+        reason: u32,
+        src: *mut c_void,
+        dst: *mut c_void,
+        data: *mut c_void,
+    ) -> u32;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, flags: u32) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -596,6 +799,15 @@ mod win {
         fn CloseHandle(h: isize) -> i32;
         fn LocalFree(ptr: *mut c_void) -> *mut c_void;
         fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+        fn CopyFileExW(
+            src: *const u16,
+            dst: *const u16,
+            progress: CopyProgressRoutine,
+            data: *mut c_void,
+            cancel: *mut i32,
+            flags: u32,
+        ) -> i32;
+        fn GetFileInformationByHandle(h: *mut c_void, info: *mut ByHandleFileInformation) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -614,6 +826,14 @@ mod win {
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn SHFileOperationW(op: *mut ShFileOpStructW) -> i32;
+        fn ShellExecuteW(
+            hwnd: isize,
+            verb: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show: i32,
+        ) -> isize;
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -625,6 +845,143 @@ mod win {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect()
+    }
+
+    /// Absolute path in `\\?\` form when it is too long for the plain Win32 limit.
+    fn api_path(p: &Path) -> io::Result<Vec<u16>> {
+        let full = std::path::absolute(p)?;
+        let text = full.as_os_str();
+        if text.encode_wide().count() < 240 || text.to_string_lossy().starts_with(r"\\?\") {
+            return Ok(path_to_wide(&full));
+        }
+        let wide = path_to_wide(&full);
+        let (prefix, skip) = if text.to_string_lossy().starts_with(r"\\") {
+            (r"\\?\UNC\", 2)
+        } else {
+            (r"\\?\", 0)
+        };
+        Ok(prefix.encode_utf16().chain(wide[skip..].iter().copied()).collect())
+    }
+
+    unsafe extern "system" fn on_copy_progress(
+        _total_size: i64,
+        total_transferred: i64,
+        _stream_size: i64,
+        _stream_transferred: i64,
+        _stream_number: u32,
+        _reason: u32,
+        _src: *mut c_void,
+        _dst: *mut c_void,
+        data: *mut c_void,
+    ) -> u32 {
+        // `data` is the callback reference that `copy_file_with_progress` keeps alive.
+        let on_progress = unsafe { &mut *data.cast::<&mut dyn FnMut(u64) -> bool>() };
+        if on_progress(total_transferred as u64) {
+            PROGRESS_CONTINUE
+        } else {
+            PROGRESS_CANCEL
+        }
+    }
+
+    pub fn copy_file_with_progress(
+        src: &Path,
+        dst: &Path,
+        mut on_progress: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<()> {
+        let (src_w, dst_w) = (api_path(src)?, api_path(dst)?);
+        let data: *mut &mut dyn FnMut(u64) -> bool = &mut on_progress;
+        let ok = unsafe {
+            CopyFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                on_copy_progress,
+                data.cast(),
+                ptr::null_mut(),
+                COPY_FILE_ALLOW_DECRYPTED_DESTINATION,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+        let (src_w, dst_w) = (api_path(src)?, api_path(dst)?);
+        // Flags 0: no MOVEFILE_REPLACE_EXISTING, so an existing file is never overwritten.
+        if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Opens a file the way Explorer does. The path is passed as data and never goes through
+    /// `cmd.exe`, where characters such as `&` in a file name would run as commands.
+    pub fn shell_open(path: &Path) -> io::Result<()> {
+        let full = std::path::absolute(path)?;
+        let file = path_to_wide(&full);
+        let dir = path_to_wide(full.parent().unwrap_or(&full));
+        let code = unsafe {
+            ShellExecuteW(
+                0,
+                ptr::null(),
+                file.as_ptr(),
+                ptr::null(),
+                dir.as_ptr(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // Values above 32 mean success; anything else is an error code.
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Volume serial number and file index, which together identify a file.
+    pub fn file_id(path: &Path) -> Option<(u32, u64)> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        let file = fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        let mut info = ByHandleFileInformation::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+            return None;
+        }
+        let index = ((info.index_high as u64) << 32) | info.index_low as u64;
+        (index != 0).then_some((info.volume_serial, index))
+    }
+
+    /// Only fixed local drives are known to have a Recycle Bin. On network shares and USB
+    /// sticks the shell would delete permanently while reporting success.
+    pub fn has_recycle_bin(path: &Path) -> bool {
+        let text = path.to_string_lossy();
+        let bytes = text.as_bytes();
+        if !(bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\") {
+            return false;
+        }
+        let root_w = to_wide(&text[..3]);
+        unsafe { GetDriveTypeW(root_w.as_ptr()) == DRIVE_FIXED }
+    }
+
+    /// Resolves `subst` drives and links in the parent folder, but not the item itself, so
+    /// that a link is recycled rather than the folder it points to.
+    fn real_location(path: &Path) -> PathBuf {
+        let resolved = path
+            .parent()
+            .zip(path.file_name())
+            .and_then(|(parent, name)| Some(fs::canonicalize(parent).ok()?.join(name)));
+        let Some(resolved) = resolved else {
+            return path.to_path_buf();
+        };
+        match resolved.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
+            _ => resolved,
+        }
     }
 
     fn wide_buf_to_string(buf: &[u16]) -> String {
@@ -654,62 +1011,49 @@ mod win {
         ))
     }
 
-    pub fn available_drives() -> Vec<DriveInfo> {
+    pub fn list_drives() -> Vec<DriveInfo> {
         let mask = unsafe { GetLogicalDrives() };
-        let mut drives = Vec::new();
-        for i in 0..26u8 {
-            if mask & (1 << i) == 0 {
-                continue;
-            }
-            let letter = (b'A' + i) as char;
-            let root_str = format!("{letter}:\\");
-            let root_w = to_wide(&root_str);
-            let drive_type = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+        (0..26u8)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| {
+                let root = format!("{}:\\", (b'A' + i) as char);
+                let root_w = to_wide(&root);
+                DriveInfo {
+                    is_fixed: unsafe { GetDriveTypeW(root_w.as_ptr()) } == DRIVE_FIXED,
+                    root: PathBuf::from(root),
+                    label: String::new(),
+                    free_bytes: 0,
+                    total_bytes: 0,
+                }
+            })
+            .collect()
+    }
 
+    pub fn available_drives() -> Vec<DriveInfo> {
+        let mut drives = list_drives();
+        for drive in &mut drives {
+            let root_w = path_to_wide(&drive.root);
             let mut vol_buf = [0u16; 128];
-            let mut fs_buf = [0u16; 32];
-            let has_info = unsafe {
-                GetVolumeInformationW(
+            let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
+            unsafe {
+                if GetVolumeInformationW(
                     root_w.as_ptr(),
                     vol_buf.as_mut_ptr(),
                     vol_buf.len() as u32,
                     ptr::null_mut(),
                     ptr::null_mut(),
                     ptr::null_mut(),
-                    fs_buf.as_mut_ptr(),
-                    fs_buf.len() as u32,
-                ) != 0
-            };
-            let label = if has_info {
-                wide_buf_to_string(&vol_buf)
-            } else {
-                String::new()
-            };
-
-            let (mut free_bytes, mut total_bytes) = (0u64, 0u64);
-            unsafe {
-                let mut free_avail = 0u64;
-                let mut total = 0u64;
-                let mut total_free = 0u64;
-                if GetDiskFreeSpaceExW(
-                    root_w.as_ptr(),
-                    &mut free_avail,
-                    &mut total,
-                    &mut total_free,
+                    ptr::null_mut(),
+                    0,
                 ) != 0
                 {
-                    free_bytes = free_avail;
-                    total_bytes = total;
+                    drive.label = wide_buf_to_string(&vol_buf);
+                }
+                if GetDiskFreeSpaceExW(root_w.as_ptr(), &mut free, &mut total, &mut total_free) != 0 {
+                    drive.free_bytes = free;
+                    drive.total_bytes = total;
                 }
             }
-
-            drives.push(DriveInfo {
-                root: PathBuf::from(root_str),
-                label,
-                free_bytes,
-                total_bytes,
-                is_fixed: drive_type == DRIVE_FIXED,
-            });
         }
         drives
     }
@@ -884,6 +1228,13 @@ mod win {
     }
 
     pub fn move_to_recycle_bin(path: &Path) -> io::Result<()> {
+        let path = &real_location(path);
+        if !has_recycle_bin(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This drive has no Recycle Bin. Nothing was deleted; use Shift+F8 to delete permanently",
+            ));
+        }
         if try_fast_recycle_ntfs(path) {
             return Ok(());
         }
@@ -897,13 +1248,22 @@ mod win {
             w_func: FO_DELETE,
             p_from: from_w.as_ptr(),
             p_to: ptr::null(),
-            f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+            // WANTNUKEWARNING: ask first if the item is too big for the bin or the bin is off.
+            f_flags: FOF_ALLOWUNDO
+                | FOF_NOCONFIRMATION
+                | FOF_SILENT
+                | FOF_NOERRORUI
+                | FOF_WANTNUKEWARNING,
             f_any_operations_aborted: 0,
             h_name_mappings: ptr::null_mut(),
             lpsz_progress_title: ptr::null(),
         };
 
-        let code = unsafe { SHFileOperationW(&mut op) };
+        let code = unsafe {
+            // The shell needs COM on the calling thread; repeated calls are harmless.
+            CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            SHFileOperationW(&mut op)
+        };
         if code != 0 || op.f_any_operations_aborted != 0 {
             return Err(io::Error::other(format!(
                 "Recycle Bin failed (code {code})"
@@ -1002,5 +1362,118 @@ mod tests {
 
         remove_entry(&base).unwrap();
         assert!(!base.exists());
+    }
+
+    #[test]
+    fn rename_never_replaces_another_file() {
+        let base = std::env::temp_dir().join(format!("rust_cmd_rename_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        let (a, b) = (base.join("a.txt"), base.join("b.txt"));
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+
+        assert!(rename_entry(&a, "b.txt").is_err());
+        assert_eq!(fs::read_to_string(&a).unwrap(), "A");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+
+        for bad in [r"sub\a.txt", "sub/a.txt", "b.txt:stream", ".."] {
+            assert!(rename_entry(&a, bad).is_err(), "{bad} was accepted");
+        }
+        assert!(a.exists());
+
+        // Changing only the case is still allowed.
+        rename_entry(&a, "A.TXT").unwrap();
+        let names: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"A.TXT".to_string()));
+
+        // Paths beyond the classic 260 character limit keep working.
+        let deep = base.join("d".repeat(120)).join("e".repeat(120));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("long.txt"), "L").unwrap();
+        let renamed = rename_entry(&deep.join("long.txt"), "longer.txt").unwrap();
+        assert_eq!(fs::read_to_string(renamed).unwrap(), "L");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_destinations_against_the_visible_folder() {
+        let base = Path::new(r"C:\work");
+        let ok = |s: &str| resolve_destination(s, base).unwrap();
+        assert!(resolve_destination("", base).is_err());
+        assert!(resolve_destination("   ", base).is_err());
+        assert!(resolve_destination("D:photos", base).is_err());
+        assert_eq!(ok("photos"), Path::new(r"C:\work\photos"));
+        assert_eq!(ok(r"..\other"), Path::new(r"C:\other"));
+        assert_eq!(ok("D:"), Path::new(r"D:\"));
+        assert_eq!(ok(r" D:\x "), Path::new(r"D:\x"));
+        assert_eq!(ok(r"\\nas\share\x"), Path::new(r"\\nas\share\x"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_paths_have_no_recycle_bin() {
+        assert!(!win::has_recycle_bin(Path::new(r"\\nas\share\file.txt")));
+        assert!(!win::has_recycle_bin(Path::new(r"\\?\UNC\nas\share\file.txt")));
+        assert!(!win::has_recycle_bin(Path::new("file.txt")));
+    }
+
+    /// The file is missing on purpose, so nothing opens on screen. With `cmd /C start` this
+    /// reported success and ran the `md` command hidden in the name.
+    #[cfg(windows)]
+    #[test]
+    fn opening_a_crafted_name_runs_nothing_and_reports_errors() {
+        let marker = format!("rc_injected_{}", std::process::id());
+        let crafted = std::env::temp_dir().join(format!("a&md,{marker}&rem.txt"));
+        let err = open_with_default_app(&crafted).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!Path::new(&marker).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lists_links_and_hidden_files_and_never_deletes_through_links() {
+        let base = std::env::temp_dir().join(format!("rust_cmd_links_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let holder = base.join("holder");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(holder.join("sub")).unwrap();
+        fs::write(real.join("keep.txt"), "k").unwrap();
+        fs::write(holder.join("secret.txt"), "s").unwrap();
+        let run = |cmd: &mut Command| assert!(cmd.output().unwrap().status.success());
+        run(Command::new("cmd").args(["/C", "mklink", "/J"]).arg(holder.join("link")).arg(&real));
+        run(Command::new("attrib").args(["+h", "+r"]).arg(holder.join("secret.txt")));
+        run(Command::new("attrib").arg("+r").arg(holder.join("sub")));
+
+        let entries = read_dir_entries(&holder).unwrap();
+        let find = |name: &str| entries.iter().find(|e| e.name == name).unwrap();
+        assert!(find("link").is_dir && find("link").is_link);
+        assert!(find("sub").is_dir && !find("sub").is_link);
+        assert!(find("secret.txt").is_hidden && !find("sub").is_hidden);
+
+        // Stopping early leaves the rest in place.
+        assert!(remove_tree(&holder, &|_| false).is_err());
+        assert!(holder.join("secret.txt").exists());
+
+        // Read-only items are deleted, and the folder behind the link is untouched.
+        remove_entry(&holder).unwrap();
+        assert!(!holder.exists());
+        assert!(real.join("keep.txt").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn quick_drive_list_matches_the_detailed_one() {
+        let roots = |list: Vec<DriveInfo>| list.into_iter().map(|d| d.root).collect::<Vec<_>>();
+        assert!(!list_drives().is_empty());
+        // Other tests add and remove a `subst` letter, so only check the system drive.
+        let system = list_drives().into_iter().find(|d| d.is_fixed).unwrap().root;
+        assert!(roots(available_drives()).contains(&system));
     }
 }

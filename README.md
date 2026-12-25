@@ -15,9 +15,9 @@
 - **Type-ahead quick search:** Start typing directly in the file list to jump to matching entries; repeat a single letter to cycle through matches.
 - **Smart filtering:** Supports substrings, wildcards (`*.rs`, `img_??.png`), extension filters (`ext:jpg,png`), and exclusions (`-ext:lnk`).
 - **Natural sorting & local timestamps:** `file2.txt` sorts before `file10.txt`; Size and Modified start descending (largest/newest first); dates display in local time.
-- **Background Fast Copy / Move (`F5` / `F6`):** Multi-threaded parallel copy engine with live progress bar, speed (MB/s), cancel button, atomic replace, and conflict handling (**Replace**, **Skip**, or **Keep both**). Moves on the same drive use instant rename.
-- **Instant Name Index Search (`Ctrl+F` / `Alt+F7`):** Compact string-interned background file index of local drives (cached to disk) with instant filtering (`*.pdf`, `ext:rs,toml`, `-ext:tmp`) that jumps directly to the selected file.
-- **Safe Delete (`F8` / `Shift+F8`):** `F8` sends files to the Windows Recycle Bin (using a fast NTFS `$Recycle.Bin` path with `SHFileOperationW` fallback and cloud-file protection). `Shift+F8` (or the dialog checkbox) deletes permanently.
+- **Background Fast Copy / Move (`F5` / `F6`):** Multi-threaded parallel copy engine with live progress bar, speed (MB/s), cancel button, atomic replace, and conflict handling (**Replace**, **Skip**, or **Keep both**). Moves on the same drive use instant rename and merge into existing folders. Dates, attributes and alternate data streams are kept.
+- **Instant Name Index Search (`Ctrl+F` / `Alt+F7`):** Compact string-interned background file index of local drives (cached to disk, refreshed in the background when over an hour old) with instant filtering (`*.pdf`, `ext:rs,toml`, `-ext:tmp`) that jumps directly to the selected file.
+- **Safe Delete (`F8` / `Shift+F8`):** `F8` sends files to the Windows Recycle Bin (using a fast NTFS `$Recycle.Bin` path with `SHFileOperationW` fallback and cloud-file protection). On drives without a Recycle Bin (network shares, USB sticks) `F8` refuses instead of deleting. `Shift+F8` (or the dialog checkbox) deletes permanently.
 - **Smart F3 Viewer & F4 Editor:** `F3` previews UTF-8, UTF-16 (LE/BE, with or without BOM), and binary files as hex; `F4` opens files in Notepad.
 - **Drive info:** Drive selector buttons display volume label and free/total disk space on hover.
 - **Bilingual UI (EN / SV):** English by default, switchable live to Swedish from the top bar.

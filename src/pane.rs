@@ -141,7 +141,7 @@ impl Pane {
                 if e.is_parent {
                     return true;
                 }
-                if !self.show_hidden && e.name.starts_with('.') {
+                if !self.show_hidden && e.is_hidden {
                     return false;
                 }
                 if name_filter.is_empty() {
@@ -578,5 +578,26 @@ mod tests {
             names,
             vec!["file1.txt", "file2.txt", "file02.txt", "File3.txt", "file10.txt"]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn show_hidden_respects_the_windows_hidden_flag() {
+        let base = std::env::temp_dir().join(format!("rust_cmd_hidden_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        for name in ["plain.txt", "flagged.txt", ".dotfile"] {
+            fs::write(base.join(name), "x").unwrap();
+        }
+        let flagged = base.join("flagged.txt");
+        std::process::Command::new("attrib").arg("+h").arg(&flagged).status().unwrap();
+
+        let mut pane = Pane::new(base.clone());
+        assert_eq!(pane.entries.len(), 4); // `..` + three files
+        pane.show_hidden = false;
+        pane.apply_filter_and_sort();
+        let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["..", "plain.txt"]);
+        let _ = fs::remove_dir_all(&base);
     }
 }

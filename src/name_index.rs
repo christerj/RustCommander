@@ -13,12 +13,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::filter::NameFilter;
 
 const NONE: u32 = u32::MAX;
-const CACHE_MAGIC: &[u8; 8] = b"RCIDX001";
+const CACHE_MAGIC: &[u8; 8] = b"RCIDX002";
+
+/// Entry size in the cache file: parent, name, folder flag, size and root.
+const ENTRY_BYTES: u64 = 4 + 4 + 1 + 8 + 2;
 
 const SKIP_DIRS: &[&str] = &[
     "$recycle.bin",
@@ -48,12 +51,22 @@ pub struct NameIndex {
     size: Vec<u64>,
     roots: Vec<PathBuf>,
     root_of_entry: Vec<u16>,
-    pub built_secs: f32,
+    /// When the index was built, in seconds since 1970.
+    built_at: u64,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 impl NameIndex {
     pub fn len(&self) -> usize {
         self.name_id.len()
+    }
+
+    /// Seconds since the index was built.
+    pub fn age_secs(&self) -> u64 {
+        unix_now().saturating_sub(self.built_at)
     }
 
     pub fn unique_names(&self) -> usize {
@@ -125,9 +138,19 @@ impl NameIndex {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = File::create(path)?;
-        let mut w = BufWriter::new(file);
+        // Write to a private name first, so a crash or a second window never leaves a mixed file.
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let result = self.write_to(&temp).and_then(|()| fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+
+    fn write_to(&self, path: &Path) -> io::Result<()> {
+        let mut w = BufWriter::new(File::create(path)?);
         w.write_all(CACHE_MAGIC)?;
+        w.write_all(&self.built_at.to_le_bytes())?;
 
         w.write_all(&(self.roots.len() as u32).to_le_bytes())?;
         for root in &self.roots {
@@ -158,6 +181,7 @@ impl NameIndex {
     /// Loads a previously saved cache file if valid.
     pub fn load_from_file(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
         let mut r = BufReader::new(file);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
@@ -168,33 +192,44 @@ impl NameIndex {
             ));
         }
 
-        let root_count = read_u32(&mut r)? as usize;
+        let built_at = read_u64(&mut r)?;
+        let root_count = read_count(&mut r, 4, file_len)?;
         let mut roots = Vec::with_capacity(root_count);
         for _ in 0..root_count {
-            roots.push(PathBuf::from(read_string(&mut r)?));
+            roots.push(PathBuf::from(read_string(&mut r, file_len)?));
         }
 
-        let name_count = read_u32(&mut r)? as usize;
+        let name_count = read_count(&mut r, 4, file_len)?;
         let mut names = Vec::with_capacity(name_count);
         for _ in 0..name_count {
-            names.push(read_string(&mut r)?);
+            names.push(read_string(&mut r, file_len)?);
         }
 
-        let entry_count = read_u32(&mut r)? as usize;
+        let entry_count = read_count(&mut r, ENTRY_BYTES, file_len)?;
         let mut parent = Vec::with_capacity(entry_count);
         let mut name_id = Vec::with_capacity(entry_count);
         let mut is_dir = Vec::with_capacity(entry_count);
         let mut size = Vec::with_capacity(entry_count);
         let mut root_of_entry = Vec::with_capacity(entry_count);
 
-        for _ in 0..entry_count {
-            parent.push(read_u32(&mut r)?);
-            name_id.push(read_u32(&mut r)?);
+        for idx in 0..entry_count {
+            // A folder is always stored before its contents, which also rules out loops.
+            let parent_id = read_u32(&mut r)?;
+            let name = read_u32(&mut r)?;
+            if (parent_id != NONE && parent_id as usize >= idx) || name as usize >= name_count {
+                return Err(damaged());
+            }
+            parent.push(parent_id);
+            name_id.push(name);
             let mut flag = [0u8; 1];
             r.read_exact(&mut flag)?;
             is_dir.push(flag[0] != 0);
             size.push(read_u64(&mut r)?);
-            root_of_entry.push(read_u16(&mut r)?);
+            let root = read_u16(&mut r)?;
+            if root as usize >= root_count {
+                return Err(damaged());
+            }
+            root_of_entry.push(root);
         }
 
         Ok(Self {
@@ -205,7 +240,7 @@ impl NameIndex {
             size,
             roots,
             root_of_entry,
-            built_secs: 0.0,
+            built_at,
         })
     }
 }
@@ -254,7 +289,7 @@ pub fn spawn_build_index(
             }
             let _ = tx.send(index);
         }
-        p.done.store(true, Ordering::Relaxed);
+        p.done.store(true, Ordering::Release);
     });
 
     (progress, rx)
@@ -262,7 +297,6 @@ pub fn spawn_build_index(
 
 /// Builds a `NameIndex` synchronously (called from `spawn_build_index` and unit tests).
 pub fn build_index(roots: &[PathBuf], progress: &IndexProgress) -> NameIndex {
-    let start = Instant::now();
     let mut names: Vec<String> = Vec::new();
     let mut name_map: HashMap<String, u32> = HashMap::new();
     let mut parent: Vec<u32> = Vec::new();
@@ -338,7 +372,7 @@ pub fn build_index(roots: &[PathBuf], progress: &IndexProgress) -> NameIndex {
         size,
         roots: roots.to_vec(),
         root_of_entry,
-        built_secs: start.elapsed().as_secs_f32(),
+        built_at: unix_now(),
     }
 }
 
@@ -359,6 +393,20 @@ fn is_reparse_point(entry: &fs::DirEntry) -> bool {
     }
 }
 
+fn damaged() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Damaged index cache")
+}
+
+/// Reads an item count and rejects one that could not fit in the file, before memory is
+/// reserved for it.
+fn read_count(r: &mut impl Read, min_item_bytes: u64, file_len: u64) -> io::Result<usize> {
+    let count = read_u32(r)?;
+    if u64::from(count) * min_item_bytes > file_len {
+        return Err(damaged());
+    }
+    Ok(count as usize)
+}
+
 fn read_u32(r: &mut impl Read) -> io::Result<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
@@ -377,8 +425,8 @@ fn read_u16(r: &mut impl Read) -> io::Result<u16> {
     Ok(u16::from_le_bytes(b))
 }
 
-fn read_string(r: &mut impl Read) -> io::Result<String> {
-    let len = read_u32(r)? as usize;
+fn read_string(r: &mut impl Read, file_len: u64) -> io::Result<String> {
+    let len = read_count(r, 1, file_len)?;
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
     String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -413,6 +461,34 @@ mod tests {
         assert_eq!(loaded.len(), idx.len());
         assert_eq!(loaded.search("*.rs", 50).len(), 2);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn damaged_caches_are_rejected_without_crashing() {
+        let base = std::env::temp_dir().join(format!("rust_cmd_badidx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("docs")).unwrap();
+        fs::write(base.join("docs").join("a.txt"), "a").unwrap();
+        let idx = build_index(std::slice::from_ref(&base), &IndexProgress::new());
+        let cache = base.join("cache.bin");
+        idx.save_to_file(&cache).unwrap();
+        assert!(NameIndex::load_from_file(&cache).unwrap().age_secs() < 60);
+
+        // Overwrite every position with extreme and small wrong values, and cut the file short.
+        let good = fs::read(&cache).unwrap();
+        for pos in 0..good.len() - 3 {
+            for value in [u32::MAX, u32::MAX - 1, 7] {
+                let mut bad = good.clone();
+                bad[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
+                fs::write(&cache, &bad).unwrap();
+                if let Ok(loaded) = NameIndex::load_from_file(&cache) {
+                    loaded.search("*", 50);
+                }
+            }
+            fs::write(&cache, &good[..pos]).unwrap();
+            assert!(NameIndex::load_from_file(&cache).is_err());
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

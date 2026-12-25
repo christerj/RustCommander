@@ -192,6 +192,34 @@ impl Language {
         }
     }
 
+    pub fn transfer_deleting(self) -> &'static str {
+        match self {
+            Language::En => "Deleting",
+            Language::Sv => "Tar bort",
+        }
+    }
+
+    pub fn delete_started(self) -> &'static str {
+        match self {
+            Language::En => "Deleting in background...",
+            Language::Sv => "Borttagning körs i bakgrunden...",
+        }
+    }
+
+    pub fn delete_cancelled(self) -> &'static str {
+        match self {
+            Language::En => "Deletion cancelled. Items already deleted are not restored.",
+            Language::Sv => "Borttagningen avbröts. Redan borttagna objekt återställs inte.",
+        }
+    }
+
+    pub fn link_tag(self) -> &'static str {
+        match self {
+            Language::En => "<LINK>",
+            Language::Sv => "<LÄNK>",
+        }
+    }
+
     pub fn transfer_cancel(self) -> &'static str {
         match self {
             Language::En => "Cancel",
@@ -313,22 +341,21 @@ impl Language {
         }
     }
 
-    pub fn search_index_stats(self, entries: usize, unique: usize, secs: f32) -> String {
+    pub fn search_index_stats(self, entries: usize, unique: usize, age_secs: u64) -> String {
+        let (minutes, hours) = (age_secs / 60, age_secs / 3600);
+        let age = match self {
+            Language::En if minutes == 0 => "just now".to_string(),
+            Language::En if hours == 0 => format!("{minutes} min ago"),
+            Language::En if hours < 48 => format!("{hours} h ago"),
+            Language::En => format!("{} days ago", hours / 24),
+            Language::Sv if minutes == 0 => "nyss".to_string(),
+            Language::Sv if hours == 0 => format!("för {minutes} min sedan"),
+            Language::Sv if hours < 48 => format!("för {hours} h sedan"),
+            Language::Sv => format!("för {} dagar sedan", hours / 24),
+        };
         match self {
-            Language::En => {
-                if secs > 0.0 {
-                    format!("{entries} items ({unique} unique names) indexed in {secs:.1}s")
-                } else {
-                    format!("{entries} items ({unique} unique names) loaded from cache")
-                }
-            }
-            Language::Sv => {
-                if secs > 0.0 {
-                    format!("{entries} objekt ({unique} unika namn) indexerade på {secs:.1} s")
-                } else {
-                    format!("{entries} objekt ({unique} unika namn) laddade från cache")
-                }
-            }
+            Language::En => format!("{entries} items ({unique} unique names), indexed {age}"),
+            Language::Sv => format!("{entries} objekt ({unique} unika namn), indexerade {age}"),
         }
     }
 
@@ -596,6 +623,13 @@ impl Language {
         match self {
             Language::En => "No files or folders selected to delete.",
             Language::Sv => "Inga filer eller mappar valda att ta bort.",
+        }
+    }
+
+    pub fn status_err_destination(self, err: &str) -> String {
+        match self {
+            Language::En => format!("Invalid destination: {err}"),
+            Language::Sv => format!("Ogiltig destination: {err}"),
         }
     }
 
