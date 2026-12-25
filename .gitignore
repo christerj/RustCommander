@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Compiled Windows resource files / debug symbols
+*.res
+*.pdb
+
+# Local temp / editor / OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Generated index cache (if ever run from repo dir)
+name_index.bin
