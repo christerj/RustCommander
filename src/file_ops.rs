@@ -646,6 +646,101 @@ pub fn open_with_default_app(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Opens the "Open with" chooser for a file.
+pub fn open_with_dialog(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        win::shell_verb(path, "openas")
+    }
+    #[cfg(not(windows))]
+    {
+        open_with_default_app(path)
+    }
+}
+
+/// Shows the system properties window for a file or folder.
+pub fn show_properties(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        win::shell_verb(path, "properties")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Opens the folder containing `path` in the system file manager with `path` highlighted.
+pub fn show_in_explorer(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer has its own argument syntax. File names cannot contain quotes.
+        let mut arg = std::ffi::OsString::from("/select,\"");
+        arg.push(path);
+        arg.push("\"");
+        Command::new("explorer.exe").raw_arg(arg).spawn()?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        open_with_default_app(path.parent().unwrap_or(path))
+    }
+}
+
+/// Opens a terminal window in `dir`.
+pub fn open_terminal(dir: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x10;
+        Command::new("powershell.exe")
+            .current_dir(dir)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("x-terminal-emulator").current_dir(dir).spawn()?;
+        Ok(())
+    }
+}
+
+/// Files on the clipboard, in the format shared with Explorer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardFiles {
+    pub paths: Vec<PathBuf>,
+    /// `true` if the files were cut, so pasting moves them.
+    pub cut: bool,
+}
+
+#[cfg(windows)]
+pub use win::{
+    clear_clipboard, clipboard_files, clipboard_has_files, paste_keys_down, set_clipboard_files,
+};
+
+#[cfg(not(windows))]
+mod no_file_clipboard {
+    use super::*;
+    pub fn set_clipboard_files(_: &ClipboardFiles) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    pub fn clipboard_files() -> Option<ClipboardFiles> {
+        None
+    }
+    pub fn clipboard_has_files() -> bool {
+        false
+    }
+    pub fn clear_clipboard() {}
+    pub fn paste_keys_down() -> bool {
+        false
+    }
+}
+#[cfg(not(windows))]
+pub use no_file_clipboard::*;
+
 /// Opens a file in Notepad (Windows) or the default app elsewhere.
 pub fn open_in_editor(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
@@ -688,6 +783,14 @@ mod win {
     const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const SW_SHOWNORMAL: i32 = 1;
+    const SEE_MASK_INVOKEIDLIST: u32 = 0xC;
+    const CF_HDROP: u32 = 15;
+    const GMEM_MOVEABLE: u32 = 0x2;
+    const DROPEFFECT_COPY: u32 = 1;
+    const DROPEFFECT_MOVE: u32 = 2;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: i32 = 0x12;
+    const VK_V: i32 = 0x56;
     const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 
     static RECYCLE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -799,6 +902,11 @@ mod win {
         fn CloseHandle(h: isize) -> i32;
         fn LocalFree(ptr: *mut c_void) -> *mut c_void;
         fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn GlobalSize(mem: *mut c_void) -> usize;
         fn CopyFileExW(
             src: *const u16,
             dst: *const u16,
@@ -823,8 +931,51 @@ mod win {
         fn ConvertSidToStringSidW(sid: *mut c_void, out_str: *mut *mut u16) -> i32;
     }
 
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        size: u32,
+        mask: u32,
+        hwnd: isize,
+        verb: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+        inst_app: isize,
+        id_list: *mut c_void,
+        class: *const u16,
+        class_key: isize,
+        hot_key: u32,
+        icon: isize,
+        process: isize,
+    }
+
+    /// Header of `CF_HDROP` clipboard data; the file list follows directly after it.
+    #[repr(C)]
+    struct DropFiles {
+        files_offset: u32,
+        x: i32,
+        y: i32,
+        non_client: i32,
+        wide: i32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd: isize) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, data: *mut c_void) -> *mut c_void;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn RegisterClipboardFormatW(name: *const u16) -> u32;
+        fn GetKeyState(key: i32) -> i16;
+    }
+
     #[link(name = "shell32")]
     unsafe extern "system" {
+        fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+        fn DragQueryFileW(drop: *mut c_void, index: u32, buf: *mut u16, len: u32) -> u32;
         fn SHFileOperationW(op: *mut ShFileOpStructW) -> i32;
         fn ShellExecuteW(
             hwnd: isize,
@@ -937,6 +1088,187 @@ mod win {
         } else {
             Err(io::Error::last_os_error())
         }
+    }
+
+    /// Runs a shell command such as "properties" on a file, as its Explorer menu would.
+    pub fn shell_verb(path: &Path, verb: &str) -> io::Result<()> {
+        let file = path_to_wide(&std::path::absolute(path)?);
+        let verb = to_wide(verb);
+        let mut info = ShellExecuteInfoW {
+            size: size_of::<ShellExecuteInfoW>() as u32,
+            mask: SEE_MASK_INVOKEIDLIST,
+            hwnd: 0,
+            verb: verb.as_ptr(),
+            file: file.as_ptr(),
+            params: ptr::null(),
+            dir: ptr::null(),
+            show: SW_SHOWNORMAL,
+            inst_app: 0,
+            id_list: ptr::null_mut(),
+            class: ptr::null(),
+            class_key: 0,
+            hot_key: 0,
+            icon: 0,
+            process: 0,
+        };
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Whether Ctrl+V is held. The UI library reports a paste only when the clipboard holds
+    /// text or an image, so files need this check.
+    pub fn paste_keys_down() -> bool {
+        let down = |key| unsafe { GetKeyState(key) } < 0;
+        down(VK_V) && down(VK_CONTROL) && !down(VK_MENU)
+    }
+
+    /// Movable global memory, as the clipboard requires. Freed on drop unless released.
+    struct GlobalMem(*mut c_void);
+
+    impl GlobalMem {
+        fn new(bytes: &[u8]) -> io::Result<Self> {
+            unsafe {
+                let mem = Self(GlobalAlloc(GMEM_MOVEABLE, bytes.len()));
+                if mem.0.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let target = GlobalLock(mem.0);
+                if target.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                ptr::copy_nonoverlapping(bytes.as_ptr(), target.cast(), bytes.len());
+                GlobalUnlock(mem.0);
+                Ok(mem)
+            }
+        }
+
+        /// Hands the memory to the open clipboard, which then owns it.
+        fn give_to_clipboard(self, format: u32) -> io::Result<()> {
+            if unsafe { SetClipboardData(format, self.0) }.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            std::mem::forget(self);
+            Ok(())
+        }
+    }
+
+    impl Drop for GlobalMem {
+        fn drop(&mut self) {
+            unsafe { GlobalFree(self.0) };
+        }
+    }
+
+    struct OpenedClipboard;
+
+    impl OpenedClipboard {
+        fn new() -> io::Result<Self> {
+            // Another program may hold the clipboard for a moment.
+            for _ in 0..10 {
+                if unsafe { OpenClipboard(0) } != 0 {
+                    return Ok(Self);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    impl Drop for OpenedClipboard {
+        fn drop(&mut self) {
+            unsafe { CloseClipboard() };
+        }
+    }
+
+    fn drop_effect_format() -> u32 {
+        unsafe { RegisterClipboardFormatW(to_wide("Preferred DropEffect").as_ptr()) }
+    }
+
+    /// Builds `CF_HDROP` data: a header, then NUL-terminated paths and a final NUL.
+    fn drop_list_bytes(paths: &[PathBuf]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for field in [size_of::<DropFiles>() as u32, 0, 0, 0, 1] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        for path in paths {
+            for unit in path_to_wide(path) {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes
+    }
+
+    /// # Safety
+    /// `drop` must be a valid `CF_HDROP` memory handle.
+    unsafe fn read_drop_list(drop: *mut c_void) -> Vec<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        let count = unsafe { DragQueryFileW(drop, u32::MAX, ptr::null_mut(), 0) };
+        (0..count)
+            .map(|i| {
+                let len = unsafe { DragQueryFileW(drop, i, ptr::null_mut(), 0) } as usize;
+                let mut buf = vec![0u16; len + 1];
+                unsafe { DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32) };
+                PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]))
+            })
+            .collect()
+    }
+
+    pub fn set_clipboard_files(files: &ClipboardFiles) -> io::Result<()> {
+        let list = GlobalMem::new(&drop_list_bytes(&files.paths))?;
+        let effect = if files.cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+        let effect = GlobalMem::new(&effect.to_le_bytes())?;
+        let _open = OpenedClipboard::new()?;
+        if unsafe { EmptyClipboard() } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // The effect goes first: a list without it would turn a cut into a copy.
+        effect.give_to_clipboard(drop_effect_format())?;
+        list.give_to_clipboard(CF_HDROP)
+    }
+
+    pub fn clipboard_has_files() -> bool {
+        unsafe { IsClipboardFormatAvailable(CF_HDROP) != 0 }
+    }
+
+    pub fn clipboard_files() -> Option<ClipboardFiles> {
+        if !clipboard_has_files() {
+            return None;
+        }
+        let _open = OpenedClipboard::new().ok()?;
+        unsafe {
+            let drop = GetClipboardData(CF_HDROP);
+            if drop.is_null() {
+                return None;
+            }
+            let paths = read_drop_list(drop);
+            let effect = GetClipboardData(drop_effect_format());
+            let mut cut = false;
+            if !effect.is_null() && GlobalSize(effect) >= 4 {
+                let value = GlobalLock(effect).cast::<u32>();
+                if !value.is_null() {
+                    cut = value.read_unaligned() & DROPEFFECT_MOVE != 0;
+                    GlobalUnlock(effect);
+                }
+            }
+            (!paths.is_empty()).then_some(ClipboardFiles { paths, cut })
+        }
+    }
+
+    pub fn clear_clipboard() {
+        if let Ok(_open) = OpenedClipboard::new() {
+            unsafe { EmptyClipboard() };
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn file_list_format_is_read_back_by_windows() {
+        // Uses plain memory, so the real clipboard is left alone.
+        let paths = vec![PathBuf::from(r"C:\a b\åäö.txt"), PathBuf::from(r"D:\x")];
+        let mem = GlobalMem::new(&drop_list_bytes(&paths)).unwrap();
+        assert_eq!(unsafe { read_drop_list(mem.0) }, paths);
     }
 
     /// Volume serial number and file index, which together identify a file.

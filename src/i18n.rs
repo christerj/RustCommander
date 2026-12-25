@@ -836,6 +836,126 @@ impl Language {
     }
 }
 
+/// Declares texts that take no arguments. Both languages are required for each one.
+macro_rules! texts {
+    ($($name:ident: $en:literal, $sv:literal;)*) => {
+        impl Language {
+            $(pub fn $name(self) -> &'static str {
+                match self {
+                    Language::En => $en,
+                    Language::Sv => $sv,
+                }
+            })*
+        }
+    };
+}
+
+texts! {
+    menu_file: "File", "Arkiv";
+    menu_edit: "Edit", "Redigera";
+    menu_view: "View", "Visa";
+    menu_go: "Go", "Gå";
+    menu_tools: "Tools", "Verktyg";
+    menu_help: "Help", "Hjälp";
+    menu_language: "Language", "Språk";
+    menu_sort: "Sort by", "Sortera efter";
+    cmd_open: "Open", "Öppna";
+    cmd_open_with: "Open with...", "Öppna med...";
+    cmd_open_new_tab: "Open in new tab", "Öppna i ny flik";
+    cmd_view: "View", "Visa innehåll";
+    cmd_edit: "Edit in Notepad", "Redigera i Anteckningar";
+    cmd_copy_to: "Copy to...", "Kopiera till...";
+    cmd_move_to: "Move to...", "Flytta till...";
+    cmd_rename: "Rename...", "Byt namn...";
+    cmd_recycle: "Move to Recycle Bin...", "Flytta till papperskorgen...";
+    cmd_delete: "Delete permanently...", "Ta bort permanent...";
+    cmd_new_folder: "New folder...", "Ny mapp...";
+    cmd_new_tab: "New tab", "Ny flik";
+    cmd_close_tab: "Close tab", "Stäng flik";
+    cmd_properties: "Properties", "Egenskaper";
+    cmd_folder_properties: "Folder properties", "Mappens egenskaper";
+    cmd_exit: "Exit", "Avsluta";
+    cmd_cut: "Cut", "Klipp ut";
+    cmd_copy: "Copy", "Kopiera";
+    cmd_paste: "Paste", "Klistra in";
+    cmd_copy_path: "Copy full path", "Kopiera fullständig sökväg";
+    cmd_copy_name: "Copy name", "Kopiera namn";
+    cmd_select_all: "Select all", "Markera alla";
+    cmd_clear_selection: "Clear selection", "Avmarkera alla";
+    cmd_invert_selection: "Invert selection", "Invertera markering";
+    cmd_refresh: "Refresh", "Uppdatera";
+    cmd_swap: "Swap panes", "Byt plats på panelerna";
+    cmd_same_folder: "Show this folder in other pane", "Visa mappen i andra panelen";
+    cmd_up: "Up one level", "Upp en nivå";
+    cmd_home: "Home folder", "Hemmapp";
+    cmd_search: "Search files...", "Sök filer...";
+    cmd_rebuild_index: "Rebuild search index", "Bygg om sökindex";
+    cmd_explorer: "Show in Explorer", "Visa i Utforskaren";
+    cmd_terminal: "Open terminal here", "Öppna terminal här";
+    cmd_shortcuts: "Keyboard shortcuts", "Kortkommandon";
+    cmd_about: "About Rust Commander", "Om Rust Commander";
+    about_text: "A fast dual-pane file manager written in Rust.", "En snabb filhanterare med två paneler, skriven i Rust.";
+    status_nothing_to_paste: "There are no files on the clipboard.", "Det finns inga filer i urklipp.";
+    status_nothing_selected: "No files or folders selected.", "Inga filer eller mappar valda.";
+    status_index_started: "Rebuilding the search index...", "Bygger om sökindexet...";
+}
+
+impl Language {
+    pub fn status_clipboard(self, count: usize, cut: bool) -> String {
+        match (self, cut) {
+            (Language::En, false) => format!("Copied {count} item(s) to the clipboard."),
+            (Language::En, true) => format!("Cut {count} item(s). Paste to move them."),
+            (Language::Sv, false) => format!("Kopierade {count} objekt till urklipp."),
+            (Language::Sv, true) => format!("Klippte ut {count} objekt. Klistra in för att flytta."),
+        }
+    }
+
+    pub fn status_err_action(self, err: &str) -> String {
+        match self {
+            Language::En => format!("That did not work: {err}"),
+            Language::Sv => format!("Det gick inte: {err}"),
+        }
+    }
+
+    /// Rows for the keyboard shortcut window.
+    pub fn shortcut_rows(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Language::En => &[
+                ("Tab", "Switch pane"),
+                ("Ctrl+T / Ctrl+W", "New tab / close tab"),
+                ("Ctrl+Tab", "Next tab"),
+                ("Enter / Backspace", "Open / up one level"),
+                ("Space / Insert", "Select and move down"),
+                ("Ctrl+A / Ctrl+D", "Select all / clear selection"),
+                ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut / paste files"),
+                ("F2", "Rename"),
+                ("F3 / F4", "View / edit"),
+                ("F5 / F6", "Copy / move to other pane"),
+                ("F7", "New folder"),
+                ("F8 / Shift+F8", "Recycle / delete permanently"),
+                ("Ctrl+F / Alt+F7", "Search files"),
+                ("Ctrl+R / Ctrl+U", "Refresh / swap panes"),
+            ],
+            Language::Sv => &[
+                ("Tab", "Byt panel"),
+                ("Ctrl+T / Ctrl+W", "Ny flik / stäng flik"),
+                ("Ctrl+Tab", "Nästa flik"),
+                ("Enter / Backspace", "Öppna / upp en nivå"),
+                ("Space / Insert", "Markera och gå nedåt"),
+                ("Ctrl+A / Ctrl+D", "Markera alla / avmarkera"),
+                ("Ctrl+C / Ctrl+X / Ctrl+V", "Kopiera / klipp ut / klistra in filer"),
+                ("F2", "Byt namn"),
+                ("F3 / F4", "Visa / redigera"),
+                ("F5 / F6", "Kopiera / flytta till andra panelen"),
+                ("F7", "Ny mapp"),
+                ("F8 / Shift+F8", "Papperskorg / ta bort permanent"),
+                ("Ctrl+F / Alt+F7", "Sök filer"),
+                ("Ctrl+R / Ctrl+U", "Uppdatera / byt plats på panelerna"),
+            ],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

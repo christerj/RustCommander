@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 
 use crate::fast_copy::{self, ConflictMode, CopyProgress, TransferOp};
-use crate::file_ops::{self, DriveInfo, FileEntry};
+use crate::file_ops::{self, ClipboardFiles, DriveInfo, FileEntry};
 use crate::i18n::Language;
 use crate::name_index::{self, IndexProgress, NameIndex, SearchHit};
 use crate::pane::{Pane, PaneError, PaneGroup, SortColumn};
@@ -81,15 +81,154 @@ fn dialog_buttons(
     }
 }
 
+/// An action that can be chosen from the menu bar or a context menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Command {
+    Open,
+    OpenWith,
+    OpenNewTab,
+    View,
+    Edit,
+    CopyTo,
+    MoveTo,
+    Rename,
+    Recycle,
+    Delete,
+    NewFolder,
+    NewTab,
+    CloseTab,
+    Properties,
+    FolderProperties,
+    Exit,
+    Cut,
+    Copy,
+    Paste,
+    CopyPath,
+    CopyName,
+    SelectAll,
+    ClearSelection,
+    InvertSelection,
+    Refresh,
+    Swap,
+    SameFolder,
+    ToggleHidden,
+    Sort(SortColumn),
+    SetLanguage(Language),
+    Up,
+    Home,
+    GoTo(PathBuf),
+    Search,
+    RebuildIndex,
+    Explorer,
+    Terminal,
+    Shortcuts,
+    About,
+}
+
+/// Collects the command chosen in an open menu.
+struct MenuUi<'a> {
+    ui: &'a mut egui::Ui,
+    chosen: &'a mut Option<Command>,
+}
+
+impl MenuUi<'_> {
+    fn item(&mut self, enabled: bool, label: &str, shortcut: &str, command: Command) {
+        let button = egui::Button::new(label).shortcut_text(shortcut);
+        if self.ui.add_enabled(enabled, button).clicked() {
+            *self.chosen = Some(command);
+            self.ui.close();
+        }
+    }
+
+    fn check(&mut self, checked: bool, label: &str, command: Command) {
+        if self.ui.selectable_label(checked, label).clicked() {
+            *self.chosen = Some(command);
+            self.ui.close();
+        }
+    }
+
+    fn separator(&mut self) {
+        self.ui.separator();
+    }
+}
+
+/// What the items in a menu can act on.
+#[derive(Clone, Copy)]
+struct MenuTarget {
+    /// The cursor is on a file or folder (not `..`).
+    entry: bool,
+    is_dir: bool,
+    /// At least one file or folder is selected or under the cursor.
+    any: bool,
+}
+
+impl MenuTarget {
+    fn of(pane: &Pane) -> Self {
+        let current = pane.current_entry().filter(|e| !e.is_parent);
+        Self {
+            entry: current.is_some(),
+            is_dir: current.is_some_and(|e| e.is_dir),
+            any: !pane.action_targets().is_empty(),
+        }
+    }
+}
+
+fn clipboard_items(menu: &mut MenuUi<'_>, lang: Language, target: MenuTarget) {
+    menu.item(target.any, lang.cmd_cut(), "Ctrl+X", Command::Cut);
+    menu.item(target.any, lang.cmd_copy(), "Ctrl+C", Command::Copy);
+    let can_paste = file_ops::clipboard_has_files();
+    menu.item(can_paste, lang.cmd_paste(), "Ctrl+V", Command::Paste);
+}
+
+/// Context menu for a file or folder row.
+fn entry_menu(menu: &mut MenuUi<'_>, lang: Language, target: MenuTarget) {
+    menu.item(true, lang.cmd_open(), "Enter", Command::Open);
+    if target.is_dir {
+        menu.item(true, lang.cmd_open_new_tab(), "", Command::OpenNewTab);
+    } else {
+        menu.item(true, lang.cmd_open_with(), "", Command::OpenWith);
+        menu.item(true, lang.cmd_view(), "F3", Command::View);
+        menu.item(true, lang.cmd_edit(), "F4", Command::Edit);
+    }
+    menu.separator();
+    clipboard_items(menu, lang, target);
+    menu.item(true, lang.cmd_copy_path(), "", Command::CopyPath);
+    menu.separator();
+    menu.item(true, lang.cmd_copy_to(), "F5", Command::CopyTo);
+    menu.item(true, lang.cmd_move_to(), "F6", Command::MoveTo);
+    menu.item(true, lang.cmd_rename(), "F2", Command::Rename);
+    menu.item(true, lang.cmd_recycle(), "F8", Command::Recycle);
+    menu.item(true, lang.cmd_delete(), "Shift+F8", Command::Delete);
+    menu.separator();
+    menu.item(true, lang.cmd_explorer(), "", Command::Explorer);
+    menu.item(true, lang.cmd_properties(), "", Command::Properties);
+}
+
+/// Context menu for `..` and the empty area below the files.
+fn folder_menu(menu: &mut MenuUi<'_>, lang: Language) {
+    menu.item(true, lang.cmd_up(), "Backspace", Command::Up);
+    menu.item(true, lang.cmd_refresh(), "Ctrl+R", Command::Refresh);
+    menu.separator();
+    let can_paste = file_ops::clipboard_has_files();
+    menu.item(can_paste, lang.cmd_paste(), "Ctrl+V", Command::Paste);
+    menu.item(true, lang.cmd_new_folder(), "F7", Command::NewFolder);
+    menu.item(true, lang.cmd_select_all(), "Ctrl+A", Command::SelectAll);
+    menu.separator();
+    menu.item(true, lang.cmd_terminal(), "", Command::Terminal);
+    menu.item(true, lang.cmd_folder_properties(), "", Command::FolderProperties);
+}
+
 enum Dialog {
+    Shortcuts,
+    About,
     Copy {
-        targets: Vec<FileEntry>,
+        targets: Vec<PathBuf>,
         destination: String,
         conflict: ConflictMode,
         focus_requested: bool,
     },
     Move {
-        targets: Vec<FileEntry>,
+        targets: Vec<PathBuf>,
         destination: String,
         conflict: ConflictMode,
         focus_requested: bool,
@@ -138,6 +277,7 @@ pub struct CommanderApp {
     /// Labels and free space on their way from a background thread.
     drives_rx: Option<Receiver<Vec<DriveInfo>>>,
     dialog_was_open: bool,
+    paste_keys_were_down: bool,
     // Name index / instant search state
     name_index: Option<NameIndex>,
     index_progress: Option<Arc<IndexProgress>>,
@@ -153,21 +293,32 @@ pub struct CommanderApp {
     search_focus_requested: bool,
 }
 
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+}
+
 impl CommanderApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // Load persisted name index cache immediately if present (fast binary read).
+        let cached_index = name_index::default_cache_path()
+            .and_then(|p| NameIndex::load_from_file(&p).ok());
+        Self::with_index(&cc.egui_ctx, cached_index)
+    }
+
+    fn with_index(ctx: &Context, cached_index: Option<NameIndex>) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = COLOR_BG;
         visuals.window_fill = Color32::from_rgb(33, 38, 48);
         visuals.window_stroke = Stroke::new(1.0, COLOR_BORDER);
         visuals.extreme_bg_color = COLOR_PANEL_BG;
-        cc.egui_ctx.set_visuals(visuals);
+        ctx.set_visuals(visuals);
 
         let lang = Language::default(); // English
         let drives = file_ops::list_drives();
-        let home = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
+        let home = home_dir()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| {
                 drives
@@ -181,10 +332,6 @@ impl CommanderApp {
             .map(|d| d.root.clone())
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| home.clone());
-
-        // Load persisted name index cache immediately if present (fast binary read).
-        let cached_index = name_index::default_cache_path()
-            .and_then(|p| NameIndex::load_from_file(&p).ok());
 
         let mut app = Self {
             left: PaneGroup::new(home),
@@ -202,6 +349,7 @@ impl CommanderApp {
             close_after_transfer: false,
             drives_rx: None,
             dialog_was_open: false,
+            paste_keys_were_down: false,
             name_index: cached_index,
             index_progress: None,
             index_rx: None,
@@ -529,6 +677,201 @@ impl CommanderApp {
         }
     }
 
+    fn run_command(&mut self, ctx: &Context, command: Command) {
+        self.clear_quick_search();
+        let lang = self.lang;
+        let current_dir = self.active_pane().current_dir.clone();
+        let current = self
+            .active_pane()
+            .current_entry()
+            .filter(|e| !e.is_parent)
+            .map(|e| e.path.clone());
+        let current_or_dir = current.clone().unwrap_or_else(|| current_dir.clone());
+
+        let result = match command {
+            Command::Open => {
+                let (side, idx) = (self.active, self.active_pane().cursor);
+                self.open_entry(side, idx);
+                Ok(())
+            }
+            Command::OpenWith => file_ops::open_with_dialog(&current_or_dir),
+            Command::OpenNewTab => {
+                self.open_new_tab(self.active);
+                self.active_pane_mut().navigate_to(current_or_dir);
+                Ok(())
+            }
+            Command::View => return self.start_view(),
+            Command::Edit => return self.start_edit(),
+            Command::CopyTo => return self.start_copy(),
+            Command::MoveTo => return self.start_move(),
+            Command::Rename => return self.start_rename(),
+            Command::Recycle => return self.start_delete(false),
+            Command::Delete => return self.start_delete(true),
+            Command::NewFolder => return self.start_mkdir(),
+            Command::NewTab => return self.open_new_tab(self.active),
+            Command::CloseTab => {
+                let idx = self.active_group_mut().active_tab;
+                return self.close_tab(self.active, idx);
+            }
+            Command::Properties => file_ops::show_properties(&current_or_dir),
+            Command::FolderProperties => file_ops::show_properties(&current_dir),
+            Command::Exit => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                Ok(())
+            }
+            Command::Cut => return self.copy_to_clipboard(true),
+            Command::Copy => return self.copy_to_clipboard(false),
+            Command::Paste => return self.paste(),
+            Command::CopyPath | Command::CopyName => {
+                let full = command == Command::CopyPath;
+                let targets = self.active_pane().action_targets();
+                let lines: Vec<String> = targets
+                    .into_iter()
+                    .map(|t| if full { t.path.to_string_lossy().into_owned() } else { t.name })
+                    .collect();
+                if lines.is_empty() {
+                    return self.set_err(lang.status_nothing_selected());
+                }
+                self.set_ok(lang.status_clipboard(lines.len(), false));
+                ctx.copy_text(lines.join("\n"));
+                Ok(())
+            }
+            Command::SelectAll => {
+                self.active_pane_mut().select_all();
+                Ok(())
+            }
+            Command::ClearSelection => {
+                self.active_pane_mut().clear_selection();
+                Ok(())
+            }
+            Command::InvertSelection => {
+                self.active_pane_mut().invert_selection();
+                Ok(())
+            }
+            Command::Refresh => {
+                self.refresh_both();
+                return self.set_ok(lang.status_refreshed());
+            }
+            Command::Swap => return self.swap_panes(),
+            Command::SameFolder => {
+                let other = match self.active {
+                    Side::Left => &mut self.right,
+                    Side::Right => &mut self.left,
+                };
+                other.active_mut().navigate_to(current_dir);
+                Ok(())
+            }
+            Command::ToggleHidden => {
+                let show = !self.active_pane().show_hidden;
+                self.left.set_show_hidden(show);
+                self.right.set_show_hidden(show);
+                Ok(())
+            }
+            Command::Sort(column) => {
+                self.active_pane_mut().toggle_sort(column);
+                Ok(())
+            }
+            Command::SetLanguage(language) => {
+                self.lang = language;
+                return self.set_ok(language.status_language_changed());
+            }
+            Command::Up => {
+                self.active_pane_mut().go_up();
+                Ok(())
+            }
+            Command::Home => {
+                if let Some(home) = home_dir() {
+                    self.active_pane_mut().navigate_to(home);
+                }
+                Ok(())
+            }
+            Command::GoTo(dir) => {
+                self.active_pane_mut().navigate_to(dir);
+                Ok(())
+            }
+            Command::Search => return self.open_search(),
+            Command::RebuildIndex => {
+                self.start_index_build();
+                return self.set_ok(lang.status_index_started());
+            }
+            Command::Explorer => match current {
+                Some(path) => file_ops::show_in_explorer(&path),
+                None => file_ops::open_with_default_app(&current_dir),
+            },
+            Command::Terminal => file_ops::open_terminal(&current_dir),
+            Command::Shortcuts => {
+                self.dialog = Some(Dialog::Shortcuts);
+                Ok(())
+            }
+            Command::About => {
+                self.dialog = Some(Dialog::About);
+                Ok(())
+            }
+        };
+        if let Err(err) = result {
+            self.set_err(lang.status_err_action(&err.to_string()));
+        }
+    }
+
+    fn copy_to_clipboard(&mut self, cut: bool) {
+        let targets = self.active_pane().action_targets();
+        if targets.is_empty() {
+            return self.set_err(self.lang.status_nothing_selected());
+        }
+        let paths: Vec<PathBuf> = targets.into_iter().map(|t| t.path).collect();
+        let count = paths.len();
+        match file_ops::set_clipboard_files(&ClipboardFiles { paths, cut }) {
+            Ok(()) => self.set_ok(self.lang.status_clipboard(count, cut)),
+            Err(err) => self.set_err(self.lang.status_err_action(&err.to_string())),
+        }
+    }
+
+    fn paste(&mut self) {
+        match file_ops::clipboard_files() {
+            Some(files) => self.paste_files(files),
+            None => self.set_err(self.lang.status_nothing_to_paste()),
+        }
+    }
+
+    /// Pastes into the active folder, asking first if a name is already taken there.
+    fn paste_files(&mut self, files: ClipboardFiles) {
+        let ClipboardFiles { paths: targets, cut } = files;
+        let dir = self.active_pane().current_dir.clone();
+        let op = if cut { TransferOp::Move } else { TransferOp::Copy };
+        let duplicating = !cut && targets.iter().all(|p| p.parent() == Some(dir.as_path()));
+        let name_taken = targets
+            .iter()
+            .filter_map(|p| p.file_name())
+            .any(|name| dir.join(name).symlink_metadata().is_ok());
+        if duplicating || !name_taken {
+            return self.start_transfer(op, targets, dir, ConflictMode::KeepBoth);
+        }
+        let destination = dir.to_string_lossy().into_owned();
+        let (conflict, focus_requested) = (ConflictMode::Replace, false);
+        self.dialog = Some(if cut {
+            Dialog::Move { targets, destination, conflict, focus_requested }
+        } else {
+            Dialog::Copy { targets, destination, conflict, focus_requested }
+        });
+    }
+
+    fn start_transfer(
+        &mut self,
+        op: TransferOp,
+        sources: Vec<PathBuf>,
+        dst: PathBuf,
+        conflict: ConflictMode,
+    ) {
+        let is_move = op == TransferOp::Move;
+        // Cut files can only be pasted once; afterwards the clipboard would point to nothing.
+        if is_move && file_ops::clipboard_files().is_some_and(|c| c.cut && c.paths == sources) {
+            file_ops::clear_clipboard();
+        }
+        self.active_transfers
+            .push(fast_copy::spawn_transfer(op, sources, dst, conflict));
+        self.set_ok(self.lang.transfer_started(is_move));
+    }
+
     fn start_copy(&mut self) {
         let targets = self.active_pane().action_targets();
         if targets.is_empty() {
@@ -537,7 +880,7 @@ impl CommanderApp {
         }
         let destination = self.inactive_pane().current_dir.to_string_lossy().into_owned();
         self.dialog = Some(Dialog::Copy {
-            targets,
+            targets: targets.into_iter().map(|t| t.path).collect(),
             destination,
             conflict: ConflictMode::Replace,
             focus_requested: false,
@@ -552,7 +895,7 @@ impl CommanderApp {
         }
         let destination = self.inactive_pane().current_dir.to_string_lossy().into_owned();
         self.dialog = Some(Dialog::Move {
-            targets,
+            targets: targets.into_iter().map(|t| t.path).collect(),
             destination,
             conflict: ConflictMode::Replace,
             focus_requested: false,
@@ -578,6 +921,13 @@ impl CommanderApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
+        // Files on the clipboard give no paste event, so watch for Ctrl+V itself. The release
+        // covers a tap so quick that the keys were never seen down.
+        let paste_down = file_ops::paste_keys_down() && ctx.input(|i| i.focused);
+        let tapped = ctx.input(|i| i.modifiers.command_only() && i.key_released(Key::V));
+        let paste = !self.paste_keys_were_down && (paste_down || tapped);
+        self.paste_keys_were_down = paste_down;
+
         if self.dialog.is_some() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.dialog = None;
@@ -779,6 +1129,18 @@ impl CommanderApp {
                 )
             });
 
+        let (copy, cut) = ctx.input(|i| {
+            // Shift+Delete also arrives as a cut; only accept the Ctrl shortcuts here.
+            let has = |event: &Event| i.modifiers.command && i.events.contains(event);
+            (has(&Event::Copy), has(&Event::Cut))
+        });
+        if copy || cut {
+            self.clear_quick_search();
+            self.copy_to_clipboard(cut);
+        } else if paste {
+            self.clear_quick_search();
+            self.paste();
+        }
         if ctrl_w {
             self.clear_quick_search();
             let side = self.active;
@@ -847,6 +1209,103 @@ impl CommanderApp {
         if ctrl_d {
             self.clear_quick_search();
             self.active_pane_mut().clear_selection();
+        }
+    }
+
+    fn draw_menu_bar(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let mut chosen = None;
+        egui::MenuBar::new().ui(ui, |ui| {
+            let pane = self.active_pane();
+            ui.menu_button(lang.menu_file(), |ui| {
+                let menu = &mut MenuUi { ui, chosen: &mut chosen };
+                let target = MenuTarget::of(pane);
+                let file = target.entry && !target.is_dir;
+                menu.item(target.entry, lang.cmd_open(), "Enter", Command::Open);
+                menu.item(file, lang.cmd_open_with(), "", Command::OpenWith);
+                menu.item(file, lang.cmd_view(), "F3", Command::View);
+                menu.item(file, lang.cmd_edit(), "F4", Command::Edit);
+                menu.separator();
+                menu.item(true, lang.cmd_new_folder(), "F7", Command::NewFolder);
+                menu.item(true, lang.cmd_new_tab(), "Ctrl+T", Command::NewTab);
+                let can_close = match self.active {
+                    Side::Left => self.left.tabs.len() > 1,
+                    Side::Right => self.right.tabs.len() > 1,
+                };
+                menu.item(can_close, lang.cmd_close_tab(), "Ctrl+W", Command::CloseTab);
+                menu.separator();
+                menu.item(target.any, lang.cmd_copy_to(), "F5", Command::CopyTo);
+                menu.item(target.any, lang.cmd_move_to(), "F6", Command::MoveTo);
+                menu.item(target.entry, lang.cmd_rename(), "F2", Command::Rename);
+                menu.item(target.any, lang.cmd_recycle(), "F8", Command::Recycle);
+                menu.item(target.any, lang.cmd_delete(), "Shift+F8", Command::Delete);
+                menu.separator();
+                menu.item(target.entry, lang.cmd_properties(), "", Command::Properties);
+                menu.item(true, lang.cmd_exit(), "Alt+F4", Command::Exit);
+            });
+            ui.menu_button(lang.menu_edit(), |ui| {
+                let menu = &mut MenuUi { ui, chosen: &mut chosen };
+                let target = MenuTarget::of(pane);
+                clipboard_items(menu, lang, target);
+                menu.separator();
+                menu.item(target.any, lang.cmd_copy_path(), "", Command::CopyPath);
+                menu.item(target.any, lang.cmd_copy_name(), "", Command::CopyName);
+                menu.separator();
+                menu.item(true, lang.cmd_select_all(), "Ctrl+A", Command::SelectAll);
+                menu.item(true, lang.cmd_clear_selection(), "Ctrl+D", Command::ClearSelection);
+                menu.item(true, lang.cmd_invert_selection(), "", Command::InvertSelection);
+            });
+            ui.menu_button(lang.menu_view(), |ui| {
+                let menu = &mut MenuUi { ui, chosen: &mut chosen };
+                menu.item(true, lang.cmd_refresh(), "Ctrl+R", Command::Refresh);
+                menu.item(true, lang.cmd_swap(), "Ctrl+U", Command::Swap);
+                menu.item(true, lang.cmd_same_folder(), "", Command::SameFolder);
+                menu.separator();
+                menu.check(pane.show_hidden, lang.chk_show_hidden(), Command::ToggleHidden);
+                menu.ui.menu_button(lang.menu_sort(), |ui| {
+                    let menu = &mut MenuUi { ui, chosen: &mut *menu.chosen };
+                    for (column, label) in [
+                        (SortColumn::Name, lang.col_name()),
+                        (SortColumn::Size, lang.col_size()),
+                        (SortColumn::Modified, lang.col_modified()),
+                    ] {
+                        menu.check(pane.sort_column == column, label, Command::Sort(column));
+                    }
+                });
+                menu.ui.menu_button(lang.menu_language(), |ui| {
+                    let menu = &mut MenuUi { ui, chosen: &mut *menu.chosen };
+                    for option in Language::ALL {
+                        menu.check(option == lang, option.display_name(), Command::SetLanguage(option));
+                    }
+                });
+            });
+            ui.menu_button(lang.menu_go(), |ui| {
+                let menu = &mut MenuUi { ui, chosen: &mut chosen };
+                menu.item(true, lang.cmd_up(), "Backspace", Command::Up);
+                menu.item(true, lang.cmd_home(), "", Command::Home);
+                menu.separator();
+                for drive in &self.drives {
+                    let label = format!("{}  {}", drive.short_label(), drive.label);
+                    menu.item(true, label.trim_end(), "", Command::GoTo(drive.root.clone()));
+                }
+            });
+            ui.menu_button(lang.menu_tools(), |ui| {
+                let menu = &mut MenuUi { ui, chosen: &mut chosen };
+                menu.item(true, lang.cmd_search(), "Ctrl+F", Command::Search);
+                let idle = self.index_progress.is_none();
+                menu.item(idle, lang.cmd_rebuild_index(), "", Command::RebuildIndex);
+                menu.separator();
+                menu.item(true, lang.cmd_explorer(), "", Command::Explorer);
+                menu.item(true, lang.cmd_terminal(), "", Command::Terminal);
+            });
+            ui.menu_button(lang.menu_help(), |ui| {
+                let menu = &mut MenuUi { ui, chosen: &mut chosen };
+                menu.item(true, lang.cmd_shortcuts(), "", Command::Shortcuts);
+                menu.item(true, lang.cmd_about(), "", Command::About);
+            });
+        });
+        if let Some(command) = chosen {
+            self.run_command(&ui.ctx().clone(), command);
         }
     }
 
@@ -995,6 +1454,7 @@ impl CommanderApp {
         // Collect actions so we avoid borrow conflicts with `&mut self`.
         let mut clicked_activate = false;
         let mut open_idx: Option<usize> = None;
+        let mut menu_command: Option<Command> = None;
         let mut nav_target: Option<PathBuf> = None;
         let mut go_up = false;
         let mut select_tab: Option<usize> = None;
@@ -1353,6 +1813,20 @@ impl CommanderApp {
                     pane.scroll_to_cursor = false;
                 }
 
+                // Registered before the rows, so it only gets clicks that miss them.
+                let list_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    Vec2::new(ui.available_width(), list_height),
+                );
+                let background_id = ui.scope_id().with(("list_background", side == Side::Left));
+                let background = ui.interact(list_rect, background_id, Sense::click());
+                if background.clicked() || background.secondary_clicked() {
+                    clicked_activate = true;
+                }
+                background.context_menu(|ui| {
+                    folder_menu(&mut MenuUi { ui, chosen: &mut menu_command }, lang);
+                });
+
                 scroll_area.show_rows(ui, ROW_HEIGHT, num_rows, |ui, row_range| {
                     for row in row_range {
                         let entry = &pane.entries[row];
@@ -1449,9 +1923,16 @@ impl CommanderApp {
                         }
                         if resp.secondary_clicked() {
                             clicked_activate = true;
-                            pane.cursor = row;
-                            pane.toggle_select_index(row);
+                            pane.target_row(row);
                         }
+                        resp.context_menu(|ui| {
+                            let menu = &mut MenuUi { ui, chosen: &mut menu_command };
+                            if pane.entries[row].is_parent {
+                                folder_menu(menu, lang);
+                            } else {
+                                entry_menu(menu, lang, MenuTarget::of(pane));
+                            }
+                        });
                         if resp.double_clicked() {
                             clicked_activate = true;
                             pane.cursor = row;
@@ -1531,6 +2012,11 @@ impl CommanderApp {
             self.open_entry(side, idx);
         }
 
+        if let Some(command) = menu_command {
+            self.active = side;
+            self.run_command(&ui.ctx().clone(), command);
+        }
+
         text_edit_has_focus
     }
 
@@ -1548,6 +2034,39 @@ impl CommanderApp {
         };
 
         match dialog {
+            Dialog::Shortcuts => {
+                egui::Window::new(lang.cmd_shortcuts())
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        egui::Grid::new("shortcut_grid")
+                            .striped(true)
+                            .spacing([24.0, 6.0])
+                            .show(ui, |ui| {
+                                for (keys, action) in lang.shortcut_rows() {
+                                    ui.label(RichText::new(*keys).monospace());
+                                    ui.label(*action);
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(8.0);
+                        close |= ui.button(lang.btn_close()).clicked();
+                    });
+            }
+            Dialog::About => {
+                egui::Window::new(lang.cmd_about())
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new("Rust Commander").heading().strong());
+                        ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                        ui.label(lang.about_text());
+                        ui.add_space(8.0);
+                        close |= ui.button(lang.btn_close()).clicked();
+                    });
+            }
             Dialog::Copy {
                 targets,
                 destination,
@@ -1587,7 +2106,7 @@ impl CommanderApp {
                                         return;
                                     }
                                 };
-                                let srcs: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
+                                let srcs = targets.clone();
                                 pending_transfer = Some((TransferOp::Copy, srcs, dst, *conflict));
                                 close = true;
                             }
@@ -1636,7 +2155,7 @@ impl CommanderApp {
                                         return;
                                     }
                                 };
-                                let srcs: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
+                                let srcs = targets.clone();
                                 pending_transfer = Some((TransferOp::Move, srcs, dst, *conflict));
                                 close = true;
                             }
@@ -1815,10 +2334,7 @@ impl CommanderApp {
             self.set_err(lang.status_err_destination(&err));
         }
         if let Some((op, srcs, dst, conflict)) = pending_transfer {
-            let is_move = op == TransferOp::Move;
-            let progress = fast_copy::spawn_transfer(op, srcs, dst, conflict);
-            self.active_transfers.push(progress);
-            self.set_ok(lang.transfer_started(is_move));
+            self.start_transfer(op, srcs, dst, conflict);
         }
         if let Some((paths, permanent)) = pending_delete {
             self.active_transfers.push(fast_copy::spawn_delete(paths, permanent));
@@ -2038,6 +2554,12 @@ impl CommanderApp {
 
 impl eframe::App for CommanderApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl CommanderApp {
+    fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if !self.active_transfers.is_empty() && ctx.input(|i| i.viewport().close_requested()) {
             // Let the workers stop and remove their temp files before the process exits.
@@ -2061,6 +2583,8 @@ impl eframe::App for CommanderApp {
                     .inner_margin(Margin::symmetric(8, 5)),
             )
             .show(ui, |ui| {
+                self.draw_menu_bar(ui);
+                ui.add_space(2.0);
                 self.draw_top_bar(ui);
             });
 
@@ -2183,5 +2707,200 @@ mod tests {
             }
             assert!(visible, "row {row} is outside the visible list");
         }
+    }
+
+    /// Drives the whole window without a screen: clicks are aimed at visible texts.
+    struct TestWindow {
+        ctx: Context,
+        app: CommanderApp,
+        texts: Vec<(String, egui::Rect)>,
+        dir: PathBuf,
+        time: f64,
+    }
+
+    impl TestWindow {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("rust_cmd_ui_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("left").join("folder")).unwrap();
+            std::fs::create_dir_all(dir.join("right")).unwrap();
+            for file in ["alpha.txt", "beta.txt"] {
+                std::fs::write(dir.join("left").join(file), file).unwrap();
+            }
+            let ctx = Context::default();
+            let mut app = CommanderApp::with_index(&ctx, None);
+            app.left = PaneGroup::new(dir.join("left"));
+            app.right = PaneGroup::new(dir.join("right"));
+            let mut window = Self { ctx, app, texts: Vec::new(), dir, time: 0.0 };
+            window.frame(vec![]);
+            window.frame(vec![]);
+            window
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.4; // short enough for a click, too slow for a double click
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(input, |ui| app.draw(ui));
+            output.textures_delta.clear();
+            fn collect(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(text) => {
+                        let rect = text.visual_bounding_rect();
+                        if clip.intersects(rect) {
+                            out.push((text.galley.text().trim().to_string(), rect));
+                        }
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, clip, out)),
+                    _ => {}
+                }
+            }
+            self.texts.clear();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, clipped.clip_rect, &mut self.texts);
+            }
+            // egui draws this warning when two widgets share an id and steal each other's clicks.
+            let clash = self.texts.iter().find(|(t, _)| t.contains("use of widget ID"));
+            assert!(clash.is_none(), "{clash:?}");
+        }
+
+        fn sees(&self, text: &str) -> bool {
+            self.texts.iter().any(|(t, _)| t == text)
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+            self.frame(vec![]);
+            self.frame(vec![]);
+        }
+
+        /// Clicks the last drawn text, since menus are drawn on top of the window.
+        fn click(&mut self, text: &str, button: egui::PointerButton) {
+            let found = self.texts.iter().rev().find(|(t, _)| t == text);
+            let pos = found.unwrap_or_else(|| panic!("no text {text:?} in {:?}", self.texts)).1.center();
+            self.click_at(pos, button);
+        }
+
+        fn wait_for_transfers(&mut self) {
+            while !self.app.active_transfers.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+                self.frame(vec![]);
+            }
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    use egui::PointerButton::{Primary, Secondary};
+
+    #[test]
+    fn context_menu_acts_on_the_clicked_row() {
+        let mut w = TestWindow::new("row");
+        w.click("beta.txt", Secondary);
+        assert!(w.sees("Open with...") && w.sees("Properties"));
+        w.click("Rename...", Primary);
+        assert!(matches!(&w.app.dialog, Some(Dialog::Rename { target, .. }) if target.name == "beta.txt"));
+    }
+
+    #[test]
+    fn context_menu_keeps_a_selection_only_when_clicked_inside_it() {
+        let mut w = TestWindow::new("selection");
+        w.app.left.active_mut().select_all();
+        w.frame(vec![]);
+        w.click("● alpha.txt", Secondary);
+        assert_eq!(w.app.left.active().action_targets().len(), 3);
+        w.click("Move to Recycle Bin...", Primary);
+        assert!(matches!(&w.app.dialog, Some(Dialog::Delete { targets, permanent: false }) if targets.len() == 3));
+
+        // Clicking outside the selection acts on that row alone.
+        w.app.dialog = None;
+        w.app.left.active_mut().clear_selection();
+        w.app.left.active_mut().toggle_select_index(1);
+        w.frame(vec![]);
+        w.click("beta.txt", Secondary);
+        let targets = w.app.left.active().action_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "beta.txt");
+    }
+
+    #[test]
+    fn empty_area_and_folder_menus_offer_their_own_items() {
+        let mut w = TestWindow::new("area");
+        // Below the last row in the left pane.
+        w.click_at(egui::pos2(300.0, 600.0), Secondary);
+        assert!(w.sees("Folder properties") && !w.sees("Rename..."));
+        w.click("New folder...", Primary);
+        assert!(matches!(w.app.dialog, Some(Dialog::MkDir { .. })));
+        w.app.dialog = None;
+        w.frame(vec![]);
+
+        w.click("📁 folder", Secondary);
+        assert!(!w.sees("Open with..."));
+        w.click("Open in new tab", Primary);
+        assert_eq!(w.app.left.tabs.len(), 2);
+        assert_eq!(w.app.left.active().current_dir, w.dir.join("left").join("folder"));
+    }
+
+    #[test]
+    fn menu_bar_runs_commands_and_is_blocked_by_dialogs() {
+        let mut w = TestWindow::new("bar");
+        w.click("Edit", Primary);
+        w.click("Select all", Primary);
+        assert_eq!(w.app.left.active().action_targets().len(), 3);
+
+        w.click("View", Primary);
+        w.click("Language", Primary);
+        w.click("Svenska", Primary);
+        assert!(w.sees("Arkiv") && w.sees("Verktyg"));
+
+        w.click("Hjälp", Primary);
+        w.click("Kortkommandon", Primary);
+        assert!(matches!(w.app.dialog, Some(Dialog::Shortcuts)));
+        w.click("Arkiv", Primary);
+        assert!(!w.sees("Avsluta"));
+    }
+
+    #[test]
+    fn pasting_duplicates_in_place_moves_cut_files_and_asks_on_conflict() {
+        let mut w = TestWindow::new("paste");
+        let (left, right) = (w.dir.join("left"), w.dir.join("right"));
+        let files = |cut| ClipboardFiles { paths: vec![left.join("alpha.txt")], cut };
+
+        w.app.paste_files(files(false));
+        w.wait_for_transfers();
+        assert!(left.join("alpha.txt").exists() && left.join("alpha (1).txt").exists());
+
+        w.app.active = Side::Right;
+        w.app.paste_files(files(false));
+        w.wait_for_transfers();
+        assert!(right.join("alpha.txt").exists() && w.app.dialog.is_none());
+
+        // Now the name is taken, so nothing happens until the user answers.
+        w.app.paste_files(files(true));
+        assert!(matches!(w.app.dialog, Some(Dialog::Move { .. })));
+        assert!(w.app.active_transfers.is_empty() && left.join("alpha.txt").exists());
+        w.app.dialog = None;
+
+        std::fs::remove_file(right.join("alpha.txt")).unwrap();
+        w.app.paste_files(files(true));
+        w.wait_for_transfers();
+        assert!(right.join("alpha.txt").exists() && !left.join("alpha.txt").exists());
     }
 }

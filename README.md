@@ -11,6 +11,8 @@
 ## Features
 
 - **Dual-pane browsing with tabs:** Independent tab bars on both sides (`Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` switch tabs, middle-click to close).
+- **Menu bar and context menus:** every common action is available from the menus. Right-click a file, a folder or the empty area below the files. (Use `Ctrl`+click or `Space` to select.)
+- **Clipboard:** `Ctrl+C`, `Ctrl+X` and `Ctrl+V` copy, cut and paste files, also to and from Explorer.
 - **Keyboard-first navigation:** `Tab` / `Shift+Tab` switches cleanly between Left and Right panes without losing focus; arrows, `PageUp`/`PageDown`, `Home`/`End`, `Enter`, `Backspace`.
 - **Type-ahead quick search:** Start typing directly in the file list to jump to matching entries; repeat a single letter to cycle through matches.
 - **Smart filtering:** Supports substrings, wildcards (`*.rs`, `img_??.png`), extension filters (`ext:jpg,png`), and exclusions (`-ext:lnk`).
@@ -31,6 +33,7 @@
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Space` / `Insert` | Toggle selection and move cursor down |
 | `Ctrl+A` / `Ctrl+D` | Select all / Clear selection |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste files |
 | `F2` | Rename |
 | `F3` | View file (UTF-8 / UTF-16 / Hex) |
 | `F4` | Edit file in Notepad |

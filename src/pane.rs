@@ -287,6 +287,21 @@ impl Pane {
         }
     }
 
+    pub fn invert_selection(&mut self) {
+        for idx in 0..self.entries.len() {
+            self.toggle_select_index(idx);
+        }
+    }
+
+    /// Prepares for a context menu on row `idx`: a marked row keeps the whole selection, any
+    /// other row becomes the only target.
+    pub fn target_row(&mut self, idx: usize) {
+        self.cursor = idx;
+        if self.entries.get(idx).is_some_and(|e| !self.selected.contains(&e.path)) {
+            self.selected.clear();
+        }
+    }
+
     pub fn clear_selection(&mut self) {
         self.selected.clear();
     }
