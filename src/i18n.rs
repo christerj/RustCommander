@@ -894,6 +894,60 @@ texts! {
     cmd_terminal: "Open terminal here", "Öppna terminal här";
     cmd_windows_menu: "More options (Windows)...", "Fler alternativ (Windows)...";
     key_windows_menu: "Shift+right-click", "Skift+högerklick";
+    cmd_favorites: "Favorites...", "Favoriter...";
+    btn_favorites: "★ Favorites", "★ Favoriter";
+    cmd_add_favorite: "Add current folder...", "Lägg till aktuell mapp...";
+    cmd_add_entry_favorite: "Add to favorites...", "Lägg till i favoriter...";
+    fav_title: "Favorites", "Favoriter";
+    fav_empty: "No favorites yet. Add the current folder below.", "Inga favoriter än. Lägg till aktuell mapp nedan.";
+    fav_hint: "Enter or 1-9: go there. Delete: remove from the list.", "Enter eller 1-9: gå dit. Delete: ta bort från listan.";
+    place_add_favorite: "Add favorite", "Lägg till favorit";
+    place_add_device: "Add folder as button", "Lägg till mapp som knapp";
+    place_name: "Name", "Namn";
+    place_path: "Folder", "Mapp";
+    place_device_hint: "For example \\\\server\\share", "Till exempel \\\\server\\delad";
+    btn_add: "Add", "Lägg till";
+    cmd_connect_drive: "Connect network drive...", "Anslut nätverksenhet...";
+    cmd_disconnect_drive: "Disconnect network drive...", "Koppla från nätverksenhet...";
+    cmd_add_device: "Add folder as button...", "Lägg till mapp som knapp...";
+    cmd_remove_device: "Remove button", "Ta bort knappen";
+    tooltip_add_device: "Add a network drive or folder", "Lägg till nätverksenhet eller mapp";
+    cmd_compare: "Compare files", "Jämför filer";
+    cmp_title: "Compare files", "Jämför filer";
+    cmp_same: "Identical", "Identiska";
+    cmp_missing: "Missing in the other pane", "Saknas i andra panelen";
+    cmp_show: "Show", "Visa";
+    cmp_back: "Back to the list", "Tillbaka till listan";
+    cmp_previous: "Previous (P)", "Föregående (P)";
+    cmp_next: "Next (N)", "Nästa (N)";
+    cmp_only_changes: "Only differences", "Bara skillnader";
+    cmp_only_line_endings: "The text is the same. Only line endings or encoding differ.", "Texten är densamma. Bara radslut eller teckenkodning skiljer.";
+    status_compare_what: "Select two files, or one that also exists in the other pane.", "Markera två filer, eller en som också finns i andra panelen.";
+    status_compare_same_file: "Both panes show the same file.", "Båda panelerna visar samma fil.";
+    cmd_batch_rename: "Rename several...", "Byt namn på flera...";
+    cmd_undo_rename: "Undo last rename of several", "Ångra senaste namnbytet på flera";
+    status_rename_busy: "Still renaming, please wait.", "Namnbytet pågår, vänta lite.";
+    status_rename_undone: "The old names are back.", "De gamla namnen är tillbaka.";
+    ren_name: "New name", "Nytt namn";
+    ren_extension: "Extension", "Filändelse";
+    ren_find: "Find", "Sök";
+    ren_replace: "Replace with", "Ersätt med";
+    ren_insert: "Insert:", "Infoga:";
+    ren_mark_name: "name", "namn";
+    ren_mark_counter: "counter", "räknare";
+    ren_mark_date: "date", "datum";
+    ren_mark_parent: "folder", "mapp";
+    ren_match_case: "Match case", "Skilj på stora och små";
+    ren_counter_start: "Counter from", "Räknare från";
+    ren_counter_step: "step", "steg";
+    ren_counter_digits: "digits", "siffror";
+    ren_case_keep: "Unchanged", "Oförändrat";
+    ren_case_lower: "lower case", "små bokstäver";
+    ren_case_upper: "UPPER CASE", "STORA BOKSTÄVER";
+    ren_case_title: "Title Case", "Stor Begynnelsebokstav";
+    ren_invalid: "not allowed", "otillåtet namn";
+    ren_duplicate: "same name twice", "samma namn två gånger";
+    ren_taken: "already exists", "finns redan";
     cmd_shortcuts: "Keyboard shortcuts", "Kortkommandon";
     cmd_about: "About Rust Commander", "Om Rust Commander";
     about_text: "A fast dual-pane file manager written in Rust.", "En snabb filhanterare med två paneler, skriven i Rust.";
@@ -903,6 +957,83 @@ texts! {
 }
 
 impl Language {
+    pub fn status_connecting(self, path: &str) -> String {
+        match self {
+            Language::En => format!("Connecting to {path}..."),
+            Language::Sv => format!("Ansluter till {path}..."),
+        }
+    }
+
+    pub fn status_place_added(self, name: &str) -> String {
+        match self {
+            Language::En => format!("Added {name}."),
+            Language::Sv => format!("Lade till {name}."),
+        }
+    }
+
+    pub fn status_renamed_many(self, count: usize) -> String {
+        match self {
+            Language::En => format!("Renamed {count} item(s). The Tools menu can undo it."),
+            Language::Sv => format!("Bytte namn på {count} objekt. Kan ångras i menyn Verktyg."),
+        }
+    }
+
+    pub fn status_err_rename_many(self, err: &str) -> String {
+        match self {
+            Language::En => format!("Nothing was renamed. {err}"),
+            Language::Sv => format!("Inget bytte namn. {err}"),
+        }
+    }
+
+    pub fn cmp_size_differs(self, left: &str, right: &str) -> String {
+        match self {
+            Language::En => format!("Different size: {left} and {right}"),
+            Language::Sv => format!("Olika storlek: {left} och {right}"),
+        }
+    }
+
+    pub fn cmp_differs_at(self, at: u64) -> String {
+        match self {
+            Language::En => format!("Same size, different content from byte {at}"),
+            Language::Sv => format!("Samma storlek, olika innehåll från byte {at}"),
+        }
+    }
+
+    pub fn cmp_summary(self, same: usize, total: usize) -> String {
+        match self {
+            Language::En => format!("{same} of {total} files are identical"),
+            Language::Sv => format!("{same} av {total} filer är identiska"),
+        }
+    }
+
+    pub fn cmp_position(self, at: usize, total: usize) -> String {
+        match self {
+            Language::En => format!("Difference {at} of {total}"),
+            Language::Sv => format!("Skillnad {at} av {total}"),
+        }
+    }
+
+    pub fn ren_title(self, count: usize) -> String {
+        match self {
+            Language::En => format!("Rename {count} item(s)"),
+            Language::Sv => format!("Byt namn på {count} objekt"),
+        }
+    }
+
+    pub fn ren_count(self, count: usize) -> String {
+        match self {
+            Language::En => format!("{count} will be renamed"),
+            Language::Sv => format!("{count} får nytt namn"),
+        }
+    }
+
+    pub fn ren_problems(self, count: usize) -> String {
+        match self {
+            Language::En => format!("{count} name(s) must be changed first"),
+            Language::Sv => format!("{count} namn måste ändras först"),
+        }
+    }
+
     pub fn status_clipboard(self, count: usize, cut: bool) -> String {
         match (self, cut) {
             (Language::En, false) => format!("Copied {count} item(s) to the clipboard."),
@@ -928,11 +1059,14 @@ impl Language {
                 ("Ctrl+Tab", "Next tab"),
                 ("Enter / Backspace", "Open / up one level"),
                 ("Space / Insert", "Select and move down"),
-                ("Ctrl+A / Ctrl+D", "Select all / clear selection"),
+                ("Ctrl+A / Ctrl+Shift+A", "Select all / clear selection"),
+                ("Ctrl+D", "Favorites"),
                 ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut / paste files"),
                 ("Shift+right-click", "Windows context menu"),
                 ("F2", "Rename"),
+                ("Ctrl+M", "Rename several"),
                 ("F3 / F4", "View / edit"),
+                ("Shift+F3", "Compare files"),
                 ("F5 / F6", "Copy / move to other pane"),
                 ("F7", "New folder"),
                 ("F8 / Shift+F8", "Recycle / delete permanently"),
@@ -945,11 +1079,14 @@ impl Language {
                 ("Ctrl+Tab", "Nästa flik"),
                 ("Enter / Backspace", "Öppna / upp en nivå"),
                 ("Space / Insert", "Markera och gå nedåt"),
-                ("Ctrl+A / Ctrl+D", "Markera alla / avmarkera"),
+                ("Ctrl+A / Ctrl+Shift+A", "Markera alla / avmarkera"),
+                ("Ctrl+D", "Favoriter"),
                 ("Ctrl+C / Ctrl+X / Ctrl+V", "Kopiera / klipp ut / klistra in filer"),
                 ("Skift+högerklick", "Windows egen meny"),
                 ("F2", "Byt namn"),
+                ("Ctrl+M", "Byt namn på flera"),
                 ("F3 / F4", "Visa / redigera"),
+                ("Shift+F3", "Jämför filer"),
                 ("F5 / F6", "Kopiera / flytta till andra panelen"),
                 ("F7", "Ny mapp"),
                 ("F8 / Shift+F8", "Papperskorg / ta bort permanent"),

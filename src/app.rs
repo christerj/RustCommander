@@ -9,11 +9,14 @@ use eframe::egui::{
     Margin, Modifiers, RichText, ScrollArea, Sense, Stroke, Vec2,
 };
 
+use crate::batch_rename::{self, BatchRenameDialog, Renames};
+use crate::compare::{CompareDialog, Pair};
 use crate::fast_copy::{self, ConflictMode, CopyProgress, TransferOp};
 use crate::file_ops::{self, ClipboardFiles, DriveInfo, FileEntry};
 use crate::i18n::Language;
 use crate::name_index::{self, IndexProgress, NameIndex, SearchHit};
 use crate::pane::{Pane, PaneError, PaneGroup, SortColumn};
+use crate::places::{self, Place, PlaceKind, Places};
 use crate::shell_menu::{self, MenuFor};
 
 const ROW_HEIGHT: f32 = 22.0;
@@ -32,12 +35,14 @@ const COLOR_CURSOR: Color32 = Color32::from_rgb(46, 94, 156);
 const COLOR_CURSOR_INACTIVE: Color32 = Color32::from_rgb(48, 55, 68);
 const COLOR_ROW_ALT: Color32 = Color32::from_rgb(34, 39, 49);
 const COLOR_DIR: Color32 = Color32::from_rgb(240, 198, 116);
-const COLOR_FILE: Color32 = Color32::from_rgb(229, 233, 240);
+pub const COLOR_FILE: Color32 = Color32::from_rgb(229, 233, 240);
 const COLOR_SELECTED: Color32 = Color32::from_rgb(255, 118, 117);
-const COLOR_MUTED: Color32 = Color32::from_rgb(148, 158, 175);
+pub const COLOR_MUTED: Color32 = Color32::from_rgb(148, 158, 175);
 const COLOR_BORDER: Color32 = Color32::from_rgb(58, 66, 82);
-const COLOR_ERROR: Color32 = Color32::from_rgb(255, 107, 107);
-const COLOR_OK: Color32 = Color32::from_rgb(152, 195, 121);
+/// Background of text boxes in dialogs, dark enough to stand out.
+pub const COLOR_FIELD: Color32 = Color32::from_rgb(17, 20, 26);
+pub const COLOR_ERROR: Color32 = Color32::from_rgb(255, 107, 107);
+pub const COLOR_OK: Color32 = Color32::from_rgb(152, 195, 121);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Side {
@@ -54,7 +59,7 @@ fn row_scroll_offset(ui: &egui::Ui, row: usize, list_height: f32) -> f32 {
 
 /// What the user chose in a dialog's button row during this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DialogChoice {
+pub enum DialogChoice {
     None,
     Confirm,
     Cancel,
@@ -67,7 +72,17 @@ fn dialog_buttons(
     confirm: impl Into<egui::WidgetText>,
     cancel: &str,
 ) -> DialogChoice {
-    let confirm = ui.button(confirm.into());
+    dialog_buttons_if(ui, true, confirm, cancel)
+}
+
+/// As `dialog_buttons`, but nothing can be confirmed until `ready`.
+pub fn dialog_buttons_if(
+    ui: &mut egui::Ui,
+    ready: bool,
+    confirm: impl Into<egui::WidgetText>,
+    cancel: &str,
+) -> DialogChoice {
+    let confirm = ui.add_enabled(ready, egui::Button::new(confirm.into()));
     let cancel = ui.button(cancel);
     let enter = ui.input(|i| i.key_pressed(Key::Enter));
     // A single-line text box gives up focus on Enter, so typing a name and pressing Enter works.
@@ -75,7 +90,7 @@ fn dialog_buttons(
 
     if cancel.clicked() {
         DialogChoice::Cancel
-    } else if confirm.clicked() || (enter && enter_is_free) {
+    } else if confirm.clicked() || (ready && enter && enter_is_free) {
         DialogChoice::Confirm
     } else {
         DialogChoice::None
@@ -126,6 +141,18 @@ enum Command {
     WindowsMenu,
     /// The Windows menu for the current folder.
     WindowsFolderMenu,
+    Favorites,
+    /// Adds the current folder.
+    AddFavorite,
+    /// Adds the folder under the cursor.
+    AddEntryFavorite,
+    AddDevice,
+    RemoveDevice(PathBuf),
+    ConnectDrive,
+    DisconnectDrive,
+    Compare,
+    BatchRename,
+    UndoRename,
     Shortcuts,
     About,
 }
@@ -190,10 +217,12 @@ fn entry_menu(menu: &mut MenuUi<'_>, lang: Language, target: MenuTarget) {
     menu.item(true, lang.cmd_open(), "Enter", Command::Open);
     if target.is_dir {
         menu.item(true, lang.cmd_open_new_tab(), "", Command::OpenNewTab);
+        menu.item(true, lang.cmd_add_entry_favorite(), "", Command::AddEntryFavorite);
     } else {
         menu.item(true, lang.cmd_open_with(), "", Command::OpenWith);
         menu.item(true, lang.cmd_view(), "F3", Command::View);
         menu.item(true, lang.cmd_edit(), "F4", Command::Edit);
+        menu.item(true, lang.cmd_compare(), "Shift+F3", Command::Compare);
     }
     menu.separator();
     clipboard_items(menu, lang, target);
@@ -202,6 +231,7 @@ fn entry_menu(menu: &mut MenuUi<'_>, lang: Language, target: MenuTarget) {
     menu.item(true, lang.cmd_copy_to(), "F5", Command::CopyTo);
     menu.item(true, lang.cmd_move_to(), "F6", Command::MoveTo);
     menu.item(true, lang.cmd_rename(), "F2", Command::Rename);
+    menu.item(true, lang.cmd_batch_rename(), "Ctrl+M", Command::BatchRename);
     menu.item(true, lang.cmd_recycle(), "F8", Command::Recycle);
     menu.item(true, lang.cmd_delete(), "Shift+F8", Command::Delete);
     menu.separator();
@@ -227,7 +257,62 @@ fn folder_menu(menu: &mut MenuUi<'_>, lang: Language) {
     menu.item(true, lang.cmd_windows_menu(), lang.key_windows_menu(), Command::WindowsFolderMenu);
 }
 
+/// The menu behind the button next to the drives.
+fn device_menu(menu: &mut MenuUi<'_>, lang: Language) {
+    menu.item(true, lang.cmd_connect_drive(), "", Command::ConnectDrive);
+    menu.item(true, lang.cmd_disconnect_drive(), "", Command::DisconnectDrive);
+    menu.separator();
+    menu.item(true, lang.cmd_add_device(), "", Command::AddDevice);
+}
+
+fn favorites_menu(menu: &mut MenuUi<'_>, lang: Language, favorites: &[Place]) {
+    for place in favorites {
+        menu.item(true, &place.name, "", Command::GoTo(place.path.clone()));
+    }
+    if !favorites.is_empty() {
+        menu.separator();
+    }
+    menu.item(true, lang.cmd_add_favorite(), "", Command::AddFavorite);
+    menu.item(true, lang.cmd_favorites(), "Ctrl+D", Command::Favorites);
+}
+
+fn device_button(ui: &mut egui::Ui, text: String, is_current: bool) -> egui::Response {
+    let (fill, color) = if is_current {
+        (COLOR_DIR, Color32::from_rgb(24, 28, 35))
+    } else {
+        (Color32::from_rgb(62, 72, 92), Color32::from_gray(235))
+    };
+    let button = egui::Button::new(RichText::new(text).color(color)).fill(fill);
+    ui.add(button.min_size(Vec2::new(0.0, 20.0)))
+}
+
+/// A folder on another computer that is being contacted before a pane opens it.
+struct PendingVisit {
+    side: Side,
+    /// Where the pane was. If the user has moved on, the answer is ignored.
+    from: PathBuf,
+    path: PathBuf,
+    rx: Receiver<std::io::Result<()>>,
+}
+
+struct RunningRename {
+    renames: Renames,
+    is_undo: bool,
+    rx: Receiver<Result<(), String>>,
+}
+
 enum Dialog {
+    Favorites {
+        selected: usize,
+    },
+    AddPlace {
+        kind: PlaceKind,
+        name: String,
+        path: String,
+        focus_requested: bool,
+    },
+    Compare(Box<CompareDialog>),
+    BatchRename(Box<BatchRenameDialog>),
     Shortcuts,
     About,
     Copy {
@@ -285,6 +370,11 @@ pub struct CommanderApp {
     close_after_transfer: bool,
     /// Labels and free space on their way from a background thread.
     drives_rx: Option<Receiver<Vec<DriveInfo>>>,
+    places: Places,
+    pending_visit: Option<PendingVisit>,
+    running_rename: Option<RunningRename>,
+    /// The latest rename of several files, for undoing it.
+    last_rename: Option<Renames>,
     /// Windows menus that are open or still running a command.
     shell_menus: Vec<Receiver<Result<(), String>>>,
     /// Replaced in tests, which must not open menus on the desktop.
@@ -318,7 +408,10 @@ impl CommanderApp {
         // Load persisted name index cache immediately if present (fast binary read).
         let cached_index = name_index::default_cache_path()
             .and_then(|p| NameIndex::load_from_file(&p).ok());
-        Self::with_index(&cc.egui_ctx, cached_index)
+        let mut app = Self::with_index(&cc.egui_ctx, cached_index);
+        app.places = Places::with_file(places::default_file());
+        app.reload_places();
+        app
     }
 
     fn with_index(ctx: &Context, cached_index: Option<NameIndex>) -> Self {
@@ -361,6 +454,10 @@ impl CommanderApp {
             active_transfers: Vec::new(),
             close_after_transfer: false,
             drives_rx: None,
+            places: Places::default(),
+            pending_visit: None,
+            running_rename: None,
+            last_rename: None,
             shell_menus: Vec::new(),
             open_shell_menu: |target, ctx| shell_menu::open(target, move || ctx.request_repaint()),
             dialog_was_open: false,
@@ -387,7 +484,8 @@ impl CommanderApp {
         let mut drives = file_ops::list_drives();
         for drive in &mut drives {
             if let Some(known) = self.drives.iter().find(|d| d.root == drive.root) {
-                *drive = DriveInfo { is_fixed: drive.is_fixed, ..known.clone() };
+                let (is_fixed, is_remote) = (drive.is_fixed, drive.is_remote);
+                *drive = DriveInfo { is_fixed, is_remote, ..known.clone() };
             }
         }
         self.drives = drives;
@@ -398,6 +496,169 @@ impl CommanderApp {
             });
             self.drives_rx = Some(rx);
         }
+    }
+
+    fn reload_places(&mut self) {
+        if let Err(err) = self.places.reload() {
+            self.set_err(self.lang.status_err_action(&err.to_string()));
+        }
+    }
+
+    /// Opens a folder in a pane. A folder on another computer is contacted in the background
+    /// first, because an unreachable one can take a long time to give up.
+    fn go_to(&mut self, ctx: &Context, side: Side, path: PathBuf) {
+        self.active = side;
+        self.pending_visit = None;
+        if !file_ops::is_remote(&path) {
+            return self.active_pane_mut().navigate_to(path);
+        }
+        self.set_ok(self.lang.status_connecting(&path.display().to_string()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ctx, target) = (ctx.clone(), path.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(std::fs::read_dir(target).map(drop));
+            ctx.request_repaint();
+        });
+        let from = self.active_pane().current_dir.clone();
+        self.pending_visit = Some(PendingVisit { side, from, path, rx });
+    }
+
+    fn poll_visit(&mut self) {
+        let Some(answer) = self.pending_visit.as_ref().and_then(|v| v.rx.try_recv().ok()) else {
+            return;
+        };
+        let Some(visit) = self.pending_visit.take() else {
+            return;
+        };
+        let group = match visit.side {
+            Side::Left => &mut self.left,
+            Side::Right => &mut self.right,
+        };
+        match answer {
+            Ok(()) if group.active().current_dir == visit.from => {
+                let path = visit.path.display().to_string();
+                group.active_mut().navigate_to(visit.path);
+                self.set_ok(path);
+            }
+            Ok(()) => {}
+            Err(err) => {
+                let message = format!("{}: {err}", visit.path.display());
+                self.set_err(self.lang.status_err_action(&message));
+            }
+        }
+    }
+
+    fn start_batch_rename(&mut self) {
+        if self.running_rename.is_some() {
+            return self.set_err(self.lang.status_rename_busy());
+        }
+        let items = self.active_pane().action_targets();
+        if items.is_empty() {
+            return self.set_err(self.lang.status_nothing_selected());
+        }
+        match file_ops::read_dir_entries(&self.active_pane().current_dir) {
+            Ok(folder) => {
+                let dialog = BatchRenameDialog::new(items, &folder);
+                self.dialog = Some(Dialog::BatchRename(Box::new(dialog)));
+            }
+            Err(err) => self.set_err(self.lang.status_err_action(&err.to_string())),
+        }
+    }
+
+    fn run_renames(&mut self, ctx: &Context, renames: Renames, is_undo: bool) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ctx, work) = (ctx.clone(), renames.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(batch_rename::rename_all(&work));
+            ctx.request_repaint();
+        });
+        self.running_rename = Some(RunningRename { renames, is_undo, rx });
+    }
+
+    fn poll_rename(&mut self) {
+        let Some(result) = self.running_rename.as_ref().and_then(|r| r.rx.try_recv().ok()) else {
+            return;
+        };
+        let Some(run) = self.running_rename.take() else {
+            return;
+        };
+        self.refresh_both();
+        match result {
+            Err(err) => self.set_err(self.lang.status_err_rename_many(&err)),
+            Ok(()) if run.is_undo => {
+                self.last_rename = None;
+                self.set_ok(self.lang.status_rename_undone());
+            }
+            Ok(()) => {
+                self.set_ok(self.lang.status_renamed_many(run.renames.len()));
+                self.last_rename = Some(run.renames);
+            }
+        }
+    }
+
+    /// Two selected files are compared with each other. One file is compared with the file
+    /// selected in the other pane, the one with the same name there, or the one under its
+    /// cursor. Three or more are each compared with the same name in the other pane.
+    fn files_to_compare(&self) -> Result<Vec<Pair>, &'static str> {
+        let lang = self.lang;
+        let other = self.inactive_pane();
+        let files: Vec<PathBuf> = self
+            .active_pane()
+            .action_targets()
+            .into_iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.path)
+            .collect();
+        let same_name = |path: &PathBuf| other.current_dir.join(path.file_name().unwrap_or_default());
+        match files.as_slice() {
+            [] => Err(lang.status_compare_what()),
+            [left, right] => Ok(vec![Pair { left: left.clone(), right: right.clone() }]),
+            [left] => {
+                let selected = other.action_targets();
+                let chosen = match selected.as_slice() {
+                    [one] if !other.selected.is_empty() && !one.is_dir => Some(one.path.clone()),
+                    _ => None,
+                };
+                let twin = Some(same_name(left)).filter(|p| p.is_file());
+                let at_cursor = other.current_entry().filter(|e| !e.is_dir).map(|e| e.path.clone());
+                let candidates = [chosen, twin, at_cursor];
+                let mut found = candidates.into_iter().flatten().peekable();
+                if found.peek().is_none() {
+                    return Err(lang.status_compare_what());
+                }
+                found
+                    .find(|right| !file_ops::is_same_file(left, right))
+                    .map(|right| vec![Pair { left: left.clone(), right }])
+                    .ok_or(lang.status_compare_same_file())
+            }
+            _ if file_ops::is_same_file(&self.active_pane().current_dir, &other.current_dir) => {
+                Err(lang.status_compare_same_file())
+            }
+            many => Ok(many
+                .iter()
+                .map(|left| Pair { left: left.clone(), right: same_name(left) })
+                .collect()),
+        }
+    }
+
+    fn start_compare(&mut self, ctx: &Context) {
+        match self.files_to_compare() {
+            Ok(pairs) => {
+                self.dialog = Some(Dialog::Compare(Box::new(CompareDialog::new(pairs, ctx))));
+            }
+            Err(message) => self.set_err(message),
+        }
+    }
+
+    fn open_favorites(&mut self) {
+        self.reload_places();
+        self.dialog = Some(Dialog::Favorites { selected: 0 });
+    }
+
+    fn start_add_place(&mut self, kind: PlaceKind, path: Option<PathBuf>) {
+        let path = path.map(|p| p.display().to_string()).unwrap_or_default();
+        let name = String::new();
+        self.dialog = Some(Dialog::AddPlace { kind, name, path, focus_requested: false });
     }
 
     fn start_index_build(&mut self) {
@@ -487,7 +748,11 @@ impl CommanderApp {
             self.set_err(self.lang.status_err_action(&err));
         }
 
-        // 4. Poll drive labels and free space.
+        // 4. Poll network folders and renames.
+        self.poll_visit();
+        self.poll_rename();
+
+        // 5. Poll drive labels and free space.
         if let Some(rx) = &self.drives_rx {
             match rx.try_recv() {
                 Ok(drives) => {
@@ -820,8 +1085,39 @@ impl CommanderApp {
                 }
                 Ok(())
             }
-            Command::GoTo(dir) => {
-                self.active_pane_mut().navigate_to(dir);
+            Command::GoTo(dir) => return self.go_to(ctx, self.active, dir),
+            Command::Favorites => return self.open_favorites(),
+            Command::AddFavorite => {
+                return self.start_add_place(PlaceKind::Favorite, Some(current_dir));
+            }
+            Command::AddEntryFavorite => {
+                return self.start_add_place(PlaceKind::Favorite, Some(current_or_dir));
+            }
+            Command::AddDevice => return self.start_add_place(PlaceKind::Device, None),
+            Command::RemoveDevice(path) => self.places.remove(PlaceKind::Device, &path),
+            Command::ConnectDrive | Command::DisconnectDrive => {
+                let connect = command == Command::ConnectDrive;
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = file_ops::network_drive_dialog(connect);
+                    let _ = tx.send(result.map_err(|e| e.to_string()));
+                    ctx.request_repaint();
+                });
+                // Handled like a Windows menu: refresh when it is done, or show the error.
+                self.shell_menus.push(rx);
+                Ok(())
+            }
+            Command::Compare => return self.start_compare(ctx),
+            Command::BatchRename => return self.start_batch_rename(),
+            Command::UndoRename => {
+                if self.running_rename.is_some() {
+                    return self.set_err(lang.status_rename_busy());
+                }
+                if let Some(renames) = self.last_rename.clone() {
+                    let back = renames.into_iter().map(|(old, new)| (new, old)).collect();
+                    self.run_renames(ctx, back, true);
+                }
                 Ok(())
             }
             Command::Search => return self.open_search(),
@@ -1068,7 +1364,7 @@ impl CommanderApp {
             ctx.input(|i| {
                 (
                     i.key_pressed(Key::F2),
-                    i.key_pressed(Key::F3),
+                    i.key_pressed(Key::F3) && !i.modifiers.shift,
                     i.key_pressed(Key::F4) && !i.modifiers.alt, // Alt+F4 closes the window
                     i.key_pressed(Key::F5),
                     i.key_pressed(Key::F6),
@@ -1082,6 +1378,25 @@ impl CommanderApp {
                     i.key_pressed(Key::Escape),
                 )
             });
+
+        let (ctrl_d, ctrl_m, shift_f3) = ctx.input(|i| {
+            (
+                i.modifiers.command && i.key_pressed(Key::D),
+                i.modifiers.command && i.key_pressed(Key::M),
+                i.modifiers.shift && i.key_pressed(Key::F3),
+            )
+        });
+        if ctrl_d || ctrl_m || shift_f3 {
+            self.clear_quick_search();
+            if ctrl_d {
+                self.open_favorites();
+            } else if ctrl_m {
+                self.start_batch_rename();
+            } else {
+                self.start_compare(ctx);
+            }
+            return;
+        }
 
         if f2 {
             self.start_rename();
@@ -1155,7 +1470,7 @@ impl CommanderApp {
             ctx.request_repaint_after(QUICK_SEARCH_TIMEOUT);
         }
 
-        let (ctrl_w, up, down, pg_up, pg_dn, home, end, enter, back, space, ins, ctrl_a, ctrl_d) =
+        let (ctrl_w, up, down, pg_up, pg_dn, home, end, enter, back, space, ins, ctrl_a, ctrl_shift_a) =
             ctx.input(|i| {
                 (
                     i.modifiers.command && i.key_pressed(Key::W),
@@ -1169,8 +1484,8 @@ impl CommanderApp {
                     i.key_pressed(Key::Backspace),
                     i.key_pressed(Key::Space),
                     i.key_pressed(Key::Insert),
-                    i.modifiers.command && i.key_pressed(Key::A),
-                    i.modifiers.command && i.key_pressed(Key::D),
+                    i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::A),
+                    i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::A),
                 )
             });
 
@@ -1251,7 +1566,7 @@ impl CommanderApp {
             self.clear_quick_search();
             self.active_pane_mut().select_all();
         }
-        if ctrl_d {
+        if ctrl_shift_a {
             self.clear_quick_search();
             self.active_pane_mut().clear_selection();
         }
@@ -1282,6 +1597,7 @@ impl CommanderApp {
                 menu.item(target.any, lang.cmd_copy_to(), "F5", Command::CopyTo);
                 menu.item(target.any, lang.cmd_move_to(), "F6", Command::MoveTo);
                 menu.item(target.entry, lang.cmd_rename(), "F2", Command::Rename);
+                menu.item(target.any, lang.cmd_batch_rename(), "Ctrl+M", Command::BatchRename);
                 menu.item(target.any, lang.cmd_recycle(), "F8", Command::Recycle);
                 menu.item(target.any, lang.cmd_delete(), "Shift+F8", Command::Delete);
                 menu.separator();
@@ -1297,7 +1613,7 @@ impl CommanderApp {
                 menu.item(target.any, lang.cmd_copy_name(), "", Command::CopyName);
                 menu.separator();
                 menu.item(true, lang.cmd_select_all(), "Ctrl+A", Command::SelectAll);
-                menu.item(true, lang.cmd_clear_selection(), "Ctrl+D", Command::ClearSelection);
+                menu.item(true, lang.cmd_clear_selection(), "Ctrl+Shift+A", Command::ClearSelection);
                 menu.item(true, lang.cmd_invert_selection(), "", Command::InvertSelection);
             });
             ui.menu_button(lang.menu_view(), |ui| {
@@ -1333,12 +1649,26 @@ impl CommanderApp {
                     let label = format!("{}  {}", drive.short_label(), drive.label);
                     menu.item(true, label.trim_end(), "", Command::GoTo(drive.root.clone()));
                 }
+                for place in &self.places.devices {
+                    menu.item(true, &place.name, "", Command::GoTo(place.path.clone()));
+                }
+                menu.separator();
+                menu.item(true, lang.cmd_favorites(), "Ctrl+D", Command::Favorites);
+                menu.item(true, lang.cmd_add_favorite(), "", Command::AddFavorite);
             });
             ui.menu_button(lang.menu_tools(), |ui| {
                 let menu = &mut MenuUi { ui, chosen: &mut chosen };
                 menu.item(true, lang.cmd_search(), "Ctrl+F", Command::Search);
                 let idle = self.index_progress.is_none();
                 menu.item(idle, lang.cmd_rebuild_index(), "", Command::RebuildIndex);
+                menu.separator();
+                menu.item(true, lang.cmd_compare(), "Shift+F3", Command::Compare);
+                let any = MenuTarget::of(pane).any;
+                menu.item(any, lang.cmd_batch_rename(), "Ctrl+M", Command::BatchRename);
+                let can_undo = self.last_rename.is_some();
+                menu.item(can_undo, lang.cmd_undo_rename(), "", Command::UndoRename);
+                menu.separator();
+                device_menu(menu, lang);
                 menu.separator();
                 menu.item(true, lang.cmd_explorer(), "", Command::Explorer);
                 menu.item(true, lang.cmd_terminal(), "", Command::Terminal);
@@ -1373,6 +1703,13 @@ impl CommanderApp {
             }
             if ui.button(lang.btn_search()).clicked() {
                 self.open_search();
+            }
+            let mut chosen = None;
+            ui.menu_button(lang.btn_favorites(), |ui| {
+                favorites_menu(&mut MenuUi { ui, chosen: &mut chosen }, lang, &self.places.favorites);
+            });
+            if let Some(command) = chosen {
+                self.run_command(&ui.ctx().clone(), command);
             }
 
             let mut show_hidden = self.active_pane().show_hidden;
@@ -1494,6 +1831,7 @@ impl CommanderApp {
     fn draw_pane(&mut self, ui: &mut egui::Ui, side: Side) -> bool {
         let is_active = self.active == side;
         let drives = self.drives.clone();
+        let devices = self.places.devices.clone();
         let lang = self.lang;
 
         // Collect actions so we avoid borrow conflicts with `&mut self`.
@@ -1549,7 +1887,7 @@ impl CommanderApp {
                     .corner_radius(CornerRadius::same(2))
                     .inner_margin(Margin::symmetric(6, 3))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let label = if side == Side::Left {
                                 lang.pane_left()
                             } else {
@@ -1577,11 +1915,7 @@ impl CommanderApp {
                             for drive in &drives {
                                 let d_label = drive.short_label();
                                 let is_current = pane.current_dir.starts_with(&drive.root);
-                                let text = if is_current {
-                                    RichText::new(d_label).strong().color(COLOR_DIR)
-                                } else {
-                                    RichText::new(d_label).color(Color32::from_gray(225))
-                                };
+                                let icon = if drive.is_remote { "🌐" } else { "💾" };
                                 let free_str = if drive.total_bytes > 0 {
                                     file_ops::format_size(drive.free_bytes)
                                 } else {
@@ -1593,11 +1927,31 @@ impl CommanderApp {
                                     String::new()
                                 };
                                 let tooltip = lang.drive_tooltip(&drive.label, &free_str, &total_str);
-                                if ui.small_button(text).on_hover_text(tooltip).clicked() {
+                                let button = device_button(ui, format!("{icon} {d_label}"), is_current);
+                                if button.on_hover_text(tooltip).clicked() {
                                     clicked_activate = true;
                                     nav_target = Some(drive.root.clone());
                                 }
                             }
+                            for device in &devices {
+                                let is_current = pane.current_dir.starts_with(&device.path);
+                                let button = device_button(ui, format!("🌐 {}", device.name), is_current)
+                                    .on_hover_text(device.path.display().to_string());
+                                if button.clicked() {
+                                    clicked_activate = true;
+                                    nav_target = Some(device.path.clone());
+                                }
+                                button.context_menu(|ui| {
+                                    let remove = Command::RemoveDevice(device.path.clone());
+                                    MenuUi { ui, chosen: &mut menu_command }
+                                        .item(true, lang.cmd_remove_device(), "", remove);
+                                });
+                            }
+                            ui.menu_button("+", |ui| {
+                                device_menu(&mut MenuUi { ui, chosen: &mut menu_command }, lang);
+                            })
+                            .response
+                            .on_hover_text(lang.tooltip_add_device());
                         });
                     });
 
@@ -2064,7 +2418,7 @@ impl CommanderApp {
         }
         if let Some(dir) = nav_target {
             self.clear_quick_search();
-            self.active_pane_mut().navigate_to(dir);
+            self.go_to(&ui.ctx().clone(), side, dir);
         }
         if let Some(idx) = open_idx {
             self.clear_quick_search();
@@ -2085,6 +2439,10 @@ impl CommanderApp {
         let mut pending_transfer: Option<(TransferOp, Vec<PathBuf>, PathBuf, ConflictMode)> = None;
         let mut pending_delete: Option<(Vec<PathBuf>, bool)> = None;
         let mut destination_error: Option<String> = None;
+        let mut next_dialog: Option<Dialog> = None;
+        let mut visit: Option<PathBuf> = None;
+        let mut batch: Option<Renames> = None;
+        let mut place_result: Option<std::io::Result<String>> = None;
         let lang = self.lang;
         let base_dir = self.active_pane().current_dir.clone();
 
@@ -2093,6 +2451,139 @@ impl CommanderApp {
         };
 
         match dialog {
+            Dialog::Compare(compare) => close = compare.show(ctx, lang),
+            Dialog::BatchRename(rename) => match rename.show(ctx, lang) {
+                batch_rename::Outcome::Open => {}
+                batch_rename::Outcome::Close => close = true,
+                batch_rename::Outcome::Rename(renames) => {
+                    batch = Some(renames);
+                    close = true;
+                }
+            },
+            Dialog::Favorites { selected } => {
+                let favorites = self.places.favorites.clone();
+                let last = favorites.len().saturating_sub(1);
+                *selected = (*selected).min(last);
+                let mut remove = None;
+                ctx.input(|i| {
+                    if i.key_pressed(Key::ArrowDown) {
+                        *selected = (*selected + 1).min(last);
+                    }
+                    if i.key_pressed(Key::ArrowUp) {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    if i.key_pressed(Key::Enter) {
+                        visit = favorites.get(*selected).map(|p| p.path.clone());
+                    }
+                    if i.key_pressed(Key::Delete) {
+                        remove = favorites.get(*selected).map(|p| p.path.clone());
+                    }
+                    let digits = [
+                        Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6,
+                        Key::Num7, Key::Num8, Key::Num9,
+                    ];
+                    for (place, key) in favorites.iter().zip(digits) {
+                        if i.key_pressed(key) {
+                            visit = Some(place.path.clone());
+                        }
+                    }
+                });
+                egui::Window::new(lang.fav_title())
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.set_width(520.0);
+                        if favorites.is_empty() {
+                            ui.label(lang.fav_empty());
+                        }
+                        ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+                            for (i, place) in favorites.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("×").on_hover_text(lang.cmd_remove_device()).clicked() {
+                                        remove = Some(place.path.clone());
+                                    }
+                                    let number = if i < 9 { format!("{}  ", i + 1) } else { "    ".to_string() };
+                                    let label = format!("{number}{}", place.name);
+                                    let row = ui
+                                        .selectable_label(i == *selected, label)
+                                        .on_hover_text(place.path.display().to_string());
+                                    if i == *selected {
+                                        row.scroll_to_me(None);
+                                    }
+                                    if row.clicked() {
+                                        visit = Some(place.path.clone());
+                                    }
+                                    let path = RichText::new(place.path.display().to_string());
+                                    ui.add(egui::Label::new(path.small().color(COLOR_MUTED)).truncate());
+                                });
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(lang.fav_hint()).small().color(COLOR_MUTED));
+                        ui.horizontal(|ui| {
+                            if ui.button(lang.cmd_add_favorite()).clicked() {
+                                next_dialog = Some(Dialog::AddPlace {
+                                    kind: PlaceKind::Favorite,
+                                    name: String::new(),
+                                    path: base_dir.display().to_string(),
+                                    focus_requested: false,
+                                });
+                            }
+                            close |= ui.button(lang.btn_close()).clicked();
+                        });
+                    });
+                close |= visit.is_some();
+                if let Some(path) = remove {
+                    let result = self.places.remove(PlaceKind::Favorite, &path);
+                    if let Err(err) = result {
+                        place_result = Some(Err(err));
+                    }
+                }
+            }
+            Dialog::AddPlace { kind, name, path, focus_requested } => {
+                let title = match kind {
+                    PlaceKind::Favorite => lang.place_add_favorite(),
+                    PlaceKind::Device => lang.place_add_device(),
+                };
+                egui::Window::new(title)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.set_width(420.0);
+                        ui.visuals_mut().extreme_bg_color = COLOR_FIELD;
+                        ui.label(lang.place_path());
+                        let hint = if *kind == PlaceKind::Device { lang.place_device_hint() } else { "" };
+                        let path_edit = egui::TextEdit::singleline(path).hint_text(hint);
+                        let path_edit = ui.add(path_edit.desired_width(f32::INFINITY));
+                        ui.label(lang.place_name());
+                        // The suggested name follows the folder until the user types another.
+                        let suggestion = Place::new("", PathBuf::from(path.trim())).name;
+                        let name_edit = egui::TextEdit::singleline(name).hint_text(suggestion);
+                        let name_edit = ui.add(name_edit.desired_width(f32::INFINITY));
+                        if !std::mem::replace(focus_requested, true) {
+                            if path.is_empty() { path_edit.request_focus() } else { name_edit.request_focus() }
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let ready = !path.trim().is_empty();
+                            match dialog_buttons_if(ui, ready, lang.btn_add(), lang.btn_cancel()) {
+                                DialogChoice::Confirm => {
+                                    let added = file_ops::resolve_destination(path, &base_dir).and_then(|p| {
+                                        let place = Place::new(name, p);
+                                        let name = place.name.clone();
+                                        self.places.add(*kind, place).map(|()| name)
+                                    });
+                                    place_result = Some(added);
+                                    close = true;
+                                }
+                                DialogChoice::Cancel => close = true,
+                                DialogChoice::None => {}
+                            }
+                        });
+                    });
+            }
             Dialog::Shortcuts => {
                 egui::Window::new(lang.cmd_shortcuts())
                     .collapsible(false)
@@ -2388,6 +2879,20 @@ impl CommanderApp {
 
         if close {
             self.dialog = None;
+        }
+        if next_dialog.is_some() {
+            self.dialog = next_dialog;
+        }
+        if let Some(path) = visit {
+            self.go_to(ctx, self.active, path);
+        }
+        if let Some(renames) = batch {
+            self.run_renames(ctx, renames, false);
+        }
+        match place_result {
+            Some(Ok(name)) => self.set_ok(lang.status_place_added(&name)),
+            Some(Err(err)) => self.set_err(lang.status_err_action(&err.to_string())),
+            None => {}
         }
         if let Some(err) = destination_error {
             self.set_err(lang.status_err_destination(&err));
@@ -2860,6 +3365,29 @@ mod tests {
             self.click_at(pos, button);
         }
 
+        fn press_key(&mut self, key: Key, modifiers: Modifiers) {
+            let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+            self.frame(vec![Event::ModifiersChanged(modifiers), event(true)]);
+            self.frame(vec![event(false), Event::ModifiersChanged(Modifiers::NONE)]);
+            self.frame(vec![]);
+        }
+
+        fn type_text(&mut self, text: &str) {
+            self.frame(vec![Event::Text(text.to_string())]);
+        }
+
+        fn wait_until(&mut self, done: impl Fn(&CommanderApp) -> bool) {
+            for _ in 0..1000 {
+                if done(&self.app) {
+                    self.frame(vec![]);
+                    return self.frame(vec![]);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                self.frame(vec![]);
+            }
+            panic!("timed out");
+        }
+
         fn wait_for_transfers(&mut self) {
             while !self.app.active_transfers.is_empty() {
                 std::thread::sleep(Duration::from_millis(5));
@@ -2990,5 +3518,134 @@ mod tests {
         w.app.paste_files(files(true));
         w.wait_for_transfers();
         assert!(right.join("alpha.txt").exists() && !left.join("alpha.txt").exists());
+    }
+
+    #[test]
+    fn favorites_open_with_ctrl_d_and_take_you_there() {
+        let mut w = TestWindow::new("favorites");
+        let folder = w.dir.join("left").join("folder");
+        w.click("📁 folder", Secondary);
+        w.click("Add to favorites...", Primary);
+        w.type_text("Mina saker");
+        w.press_key(Key::Enter, Modifiers::NONE);
+        assert_eq!(w.app.places.favorites, [Place { name: "Mina saker".into(), path: folder.clone() }]);
+
+        w.press_key(Key::D, Modifiers::COMMAND);
+        assert!(matches!(w.app.dialog, Some(Dialog::Favorites { .. })));
+        w.press_key(Key::Num1, Modifiers::NONE);
+        assert!(w.app.dialog.is_none());
+        assert_eq!(w.app.left.active().current_dir, folder);
+
+        // The dropdown goes to the same places, in the active pane.
+        w.app.active = Side::Right;
+        w.click("★ Favorites", Primary);
+        w.click("Mina saker", Primary);
+        assert_eq!(w.app.right.active().current_dir, folder);
+
+        w.press_key(Key::D, Modifiers::COMMAND);
+        w.press_key(Key::Delete, Modifiers::NONE);
+        assert!(w.app.places.favorites.is_empty());
+        assert!(folder.is_dir(), "only the shortcut may disappear");
+    }
+
+    #[test]
+    fn device_buttons_can_be_added_used_and_removed() {
+        let mut w = TestWindow::new("devices");
+        w.click("+", Primary); // the last + drawn is a tab button, so a tab opens
+        w.app.run_command(&w.ctx.clone(), Command::AddDevice);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let folder = w.dir.join("left").join("folder");
+        w.type_text(&folder.display().to_string());
+        w.press_key(Key::Enter, Modifiers::NONE);
+        assert_eq!(w.app.places.devices.len(), 1);
+
+        // Drawn in both panes; the last one belongs to the right pane.
+        w.click("🌐 folder", Primary);
+        assert_eq!(w.app.right.active().current_dir, folder);
+        w.click("🌐 folder", Secondary);
+        w.click("Remove button", Primary);
+        assert!(w.app.places.devices.is_empty());
+    }
+
+    fn compared(app: &CommanderApp) -> bool {
+        matches!(&app.dialog, Some(Dialog::Compare(c)) if c.report().is_some())
+    }
+
+    #[test]
+    fn files_are_compared_with_their_twin_or_with_each_other() {
+        let mut w = TestWindow::new("compare");
+        let (left, right) = (w.dir.join("left"), w.dir.join("right"));
+        w.click("beta.txt", Primary);
+        w.press_key(Key::F3, Modifiers::SHIFT);
+        assert!(w.app.dialog.is_none(), "nothing to compare with yet");
+
+        std::fs::write(left.join("beta.txt"), "one\ntwo\nthree").unwrap();
+        std::fs::write(right.join("beta.txt"), "one\n2\nthree").unwrap();
+        w.app.refresh_both();
+        w.frame(vec![]);
+        w.press_key(Key::F3, Modifiers::SHIFT);
+        w.wait_until(compared);
+        assert!(w.sees("Difference 1 of 1") && w.sees("two") && w.sees("2"));
+        w.press_key(Key::Escape, Modifiers::NONE);
+
+        // Two selected files are compared with each other.
+        w.app.left.active_mut().toggle_select_index(2);
+        w.app.left.active_mut().toggle_select_index(3);
+        let pairs = w.app.files_to_compare().unwrap();
+        assert_eq!(pairs, [Pair { left: left.join("alpha.txt"), right: left.join("beta.txt") }]);
+
+        // More files give a list, where a pair can be opened and left again.
+        for name in ["gamma.txt", "delta.txt"] {
+            std::fs::write(left.join(name), name).unwrap();
+        }
+        std::fs::write(right.join("gamma.txt"), "gamma.txt").unwrap();
+        w.app.refresh_both();
+        w.app.left.active_mut().select_all();
+        w.press_key(Key::F3, Modifiers::SHIFT);
+        w.wait_until(compared);
+        assert!(w.sees("1 of 4 files are identical"));
+        let beta = w.texts.iter().rposition(|(t, _)| t == "beta.txt").unwrap();
+        let show = w.texts[..beta].iter().rev().find(|(t, _)| t == "Show").unwrap().1.center();
+        w.click_at(show, Primary);
+        w.wait_until(compared);
+        assert!(w.sees("Difference 1 of 1"));
+        w.click("Back to the list", Primary);
+        assert!(w.sees("1 of 4 files are identical"));
+    }
+
+    #[test]
+    fn several_files_are_renamed_and_can_be_undone() {
+        let mut w = TestWindow::new("rename");
+        let left = w.dir.join("left");
+        w.app.left.active_mut().select_all();
+        w.press_key(Key::M, Modifiers::COMMAND);
+        let Some(Dialog::BatchRename(dialog)) = &mut w.app.dialog else {
+            panic!("no dialog");
+        };
+        dialog.rules.name = "same".to_string();
+        dialog.update();
+        w.frame(vec![]);
+        // The folder is called "same" and the files "same.txt", which clash.
+        assert!(w.sees("2 name(s) must be changed first"));
+        w.press_key(Key::Enter, Modifiers::NONE);
+        assert!(w.app.dialog.is_some() && w.app.running_rename.is_none());
+
+        let Some(Dialog::BatchRename(dialog)) = &mut w.app.dialog else {
+            panic!("no dialog");
+        };
+        dialog.rules.name = "sak [C]".to_string();
+        dialog.update();
+        w.frame(vec![]);
+        w.click("Save (Enter)", Primary);
+        w.wait_until(|app| app.running_rename.is_none() && app.last_rename.is_some());
+        for name in ["sak 01", "sak 02.txt", "sak 03.txt"] {
+            assert!(left.join(name).exists(), "{name}");
+        }
+
+        w.app.run_command(&w.ctx.clone(), Command::UndoRename);
+        w.wait_until(|app| app.running_rename.is_none());
+        assert!(left.join("folder").is_dir() && left.join("alpha.txt").exists());
+        assert!(w.app.last_rename.is_none() && !left.join("sak 01").exists());
     }
 }

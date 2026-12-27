@@ -26,6 +26,7 @@ pub struct DriveInfo {
     pub free_bytes: u64,
     pub total_bytes: u64,
     pub is_fixed: bool,
+    pub is_remote: bool,
 }
 
 impl DriveInfo {
@@ -61,6 +62,7 @@ pub fn available_drives() -> Vec<DriveInfo> {
             free_bytes: 0,
             total_bytes: 0,
             is_fixed: true,
+            is_remote: false,
         }]
     }
 }
@@ -708,6 +710,19 @@ pub fn open_terminal(dir: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+pub use win::{is_remote, network_drive_dialog};
+
+#[cfg(not(windows))]
+pub fn is_remote(_: &Path) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn network_drive_dialog(_: bool) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Files on the clipboard, in the format shared with Explorer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardFiles {
@@ -764,6 +779,8 @@ mod win {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const DRIVE_FIXED: u32 = 3;
+    const DRIVE_REMOTE: u32 = 4;
+    const RESOURCETYPE_DISK: u32 = 1;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
     const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x40000;
@@ -960,6 +977,12 @@ mod win {
         wide: i32,
     }
 
+    #[link(name = "mpr")]
+    unsafe extern "system" {
+        fn WNetConnectionDialog(owner: isize, resource_type: u32) -> u32;
+        fn WNetDisconnectDialog(owner: isize, resource_type: u32) -> u32;
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn OpenClipboard(hwnd: isize) -> i32;
@@ -1115,6 +1138,40 @@ mod win {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Whether `path` is on another computer, which may be slow or unreachable.
+    pub fn is_remote(path: &Path) -> bool {
+        use std::path::{Component, Prefix};
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return false;
+        };
+        match prefix.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                let root = to_wide(&format!("{}:\\", letter as char));
+                unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+            }
+            _ => false,
+        }
+    }
+
+    /// Shows the Windows dialog for connecting or disconnecting a network drive, and waits for
+    /// it. Windows handles any sign-in itself.
+    pub fn network_drive_dialog(connect: bool) -> io::Result<()> {
+        const CANCELLED: u32 = u32::MAX;
+        let code = unsafe {
+            CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            if connect {
+                WNetConnectionDialog(0, RESOURCETYPE_DISK)
+            } else {
+                WNetDisconnectDialog(0, RESOURCETYPE_DISK)
+            }
+        };
+        match code {
+            0 | CANCELLED => Ok(()),
+            code => Err(io::Error::from_raw_os_error(code as i32)),
+        }
     }
 
     /// Whether Ctrl+V is held. The UI library reports a paste only when the clipboard holds
@@ -1350,8 +1407,10 @@ mod win {
             .map(|i| {
                 let root = format!("{}:\\", (b'A' + i) as char);
                 let root_w = to_wide(&root);
+                let kind = unsafe { GetDriveTypeW(root_w.as_ptr()) };
                 DriveInfo {
-                    is_fixed: unsafe { GetDriveTypeW(root_w.as_ptr()) } == DRIVE_FIXED,
+                    is_fixed: kind == DRIVE_FIXED,
+                    is_remote: kind == DRIVE_REMOTE,
                     root: PathBuf::from(root),
                     label: String::new(),
                     free_bytes: 0,

@@ -2,12 +2,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod batch_rename;
+mod compare;
 mod fast_copy;
 mod file_ops;
 mod filter;
 mod i18n;
 mod name_index;
 mod pane;
+mod places;
 mod shell_menu;
 
 use app::CommanderApp;

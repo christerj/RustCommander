@@ -21,6 +21,10 @@
 - **Instant Name Index Search (`Ctrl+F` / `Alt+F7`):** Compact string-interned background file index of local drives (cached to disk, refreshed in the background when over an hour old) with instant filtering (`*.pdf`, `ext:rs,toml`, `-ext:tmp`) that jumps directly to the selected file.
 - **Safe Delete (`F8` / `Shift+F8`):** `F8` sends files to the Windows Recycle Bin (using a fast NTFS `$Recycle.Bin` path with `SHFileOperationW` fallback and cloud-file protection). On drives without a Recycle Bin (network shares, USB sticks) `F8` refuses instead of deleting. `Shift+F8` (or the dialog checkbox) deletes permanently.
 - **Smart F3 Viewer & F4 Editor:** `F3` previews UTF-8, UTF-16 (LE/BE, with or without BOM), and binary files as hex; `F4` opens files in Notepad.
+- **Favorites (`Ctrl+D`):** Save folders and jump to them from the list, with keys `1`-`9`, or from the **★ Favorites** dropdown.
+- **Drive and network buttons:** One button per drive in each pane. The `+` button connects or disconnects Windows network drives, or adds any folder (such as `\\server\share`) as a button of its own. Right-click such a button to remove it.
+- **Compare files (`Shift+F3`):** Compares two selected files, or one or more files with their namesakes in the other pane. Text files show their differences side by side.
+- **Rename several (`Ctrl+M`):** Rename files and folders from a pattern with name, counter, date and parent folder, find and replace, and letter case. Shows a live preview, checks for clashes first, and can be undone from the Tools menu.
 - **Drive info:** Drive selector buttons display volume label and free/total disk space on hover.
 - **Bilingual UI (EN / SV):** English by default, switchable live to Swedish from the top bar.
 
@@ -32,7 +36,10 @@
 | `Ctrl+T` / `Ctrl+W` | New tab / Close tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Space` / `Insert` | Toggle selection and move cursor down |
-| `Ctrl+A` / `Ctrl+D` | Select all / Clear selection |
+| `Ctrl+A` / `Ctrl+Shift+A` | Select all / Clear selection |
+| `Ctrl+D` | Favorites |
+| `Ctrl+M` | Rename several files and folders |
+| `Shift+F3` | Compare files |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste files |
 | `F2` | Rename |
 | `F3` | View file (UTF-8 / UTF-16 / Hex) |
